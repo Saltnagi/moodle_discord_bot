@@ -26,11 +26,14 @@ DATA_DIR = os.environ.get("DATA_DIR", ".")
 DB_FILE = os.path.join(DATA_DIR, "moodle_bot.db")
 LOCK_FILE = os.path.join(DATA_DIR, "moodle_bot.lock")
 
-# 初回起動時（新規ユーザーのURL登録時）に登録されるフィルターキーワード
-DEFAULT_FILTER_WORDS = ["期限", "試験"]
+# 初回登録時にDBへ保存される初期設定
+DEFAULT_FILTER_WORDS = []                       # フィルターなし（全予定が対象）
+DEFAULT_EXCLUDE_WORDS = ["開始", "フィードバック"]
+DEFAULT_PERIOD_DAYS = 7
+DEFAULT_DIGEST_ENABLED = True                   # 定刻通知ON
 
 # 定期チェック（新着通知・期限間近の通知）の間隔（分）
-CHECK_INTERVAL_MINUTES = 10
+CHECK_INTERVAL_MINUTES = 3
 
 # 提出期限の何分前から「期限間近」として通知するか
 REMINDER_BEFORE_MINUTES = 60

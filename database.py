@@ -12,8 +12,11 @@ from config import (
     BACKUP_KEEP,
     DATA_DIR,
     DB_FILE,
+    DEFAULT_DIGEST_ENABLED,
+    DEFAULT_EXCLUDE_WORDS,
     DEFAULT_FILTER_WORDS,
     DEFAULT_NOTIFY_TIMES,
+    DEFAULT_PERIOD_DAYS,
     RETENTION_DAYS,
 )
 
@@ -50,11 +53,14 @@ def get_connection() -> sqlite3.Connection:
 
 @contextmanager
 def _connect():
-    """接続を開き、正常終了ならcommit、最後に必ずcloseする"""
+    """接続を開き、正常終了ならcommit、例外時はrollbackし、最後に必ずcloseする"""
     conn = get_connection()
     try:
         yield conn
         conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -100,6 +106,56 @@ def run_migrations(conn: sqlite3.Connection):
                 (str(version),),
             )
             current_version = version
+
+
+def _default_notify_value() -> str:
+    return ",".join(DEFAULT_NOTIFY_TIMES) if DEFAULT_DIGEST_ENABLED else ""
+
+
+def _apply_default_settings(conn: sqlite3.Connection, user_id: int) -> None:
+    """指定ユーザーのフィルター・除外・期間・通知時刻を初期値に置き換える"""
+    conn.execute("DELETE FROM user_filters WHERE user_id = ?", (user_id,))
+    if DEFAULT_FILTER_WORDS:
+        conn.executemany(
+            "INSERT OR IGNORE INTO user_filters (user_id, word) VALUES (?, ?)",
+            [(user_id, w) for w in DEFAULT_FILTER_WORDS],
+        )
+
+    conn.execute("DELETE FROM user_excludes WHERE user_id = ?", (user_id,))
+    if DEFAULT_EXCLUDE_WORDS:
+        conn.executemany(
+            "INSERT OR IGNORE INTO user_excludes (user_id, word) VALUES (?, ?)",
+            [(user_id, w) for w in DEFAULT_EXCLUDE_WORDS],
+        )
+
+    conn.execute(
+        "INSERT OR REPLACE INTO user_settings (user_id, notify_times, period_days) VALUES (?, ?, ?)",
+        (user_id, _default_notify_value(), DEFAULT_PERIOD_DAYS),
+    )
+
+
+def _apply_defaults_migration_v1() -> None:
+    """既存ユーザーへ初期値を1回だけ一括適用する。"""
+    with _connect() as conn:
+        if conn.execute("SELECT 1 FROM meta WHERE key = 'defaults_applied_v1'").fetchone():
+            return
+        user_ids = [row[0] for row in conn.execute("SELECT user_id FROM users").fetchall()]
+
+    if user_ids and backup_db() is None:
+        raise RuntimeError("DBバックアップに失敗したため、初期値マイグレーションを中止しました。")
+
+    now_iso = datetime.datetime.now(JST).isoformat()
+    with _connect() as conn:
+        if conn.execute("SELECT 1 FROM meta WHERE key = 'defaults_applied_v1'").fetchone():
+            return
+        for uid in user_ids:
+            _apply_default_settings(conn, uid)
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('defaults_applied_v1', ?)",
+            (now_iso,),
+        )
+
+    log.info("既存ユーザー %d 件に初期設定を一括適用しました（defaults_applied_v1）", len(user_ids))
 
 
 def init_db() -> dict:
@@ -215,6 +271,9 @@ def init_db() -> dict:
             "INSERT OR IGNORE INTO guide_shown (user_id) SELECT user_id FROM users"
         )
 
+    _apply_defaults_migration_v1()
+
+    with _connect() as conn:
         rows = conn.execute("SELECT user_id, ics_url FROM users").fetchall()
 
     return {user_id: ics_url for user_id, ics_url in rows}
@@ -222,7 +281,7 @@ def init_db() -> dict:
 
 # --- ユーザーURL操作 ---
 def save_user_url(user_id: int, ics_url: str) -> bool:
-    """URLの保存・更新。新規ユーザーならデフォルトのフィルターも登録し、Trueを返す"""
+    """URLの保存・更新。新規登録（設定行なし）の場合は初期設定をDBに保存し、Trueを返す"""
     with _connect() as conn:
         is_new = (
             conn.execute(
@@ -230,15 +289,18 @@ def save_user_url(user_id: int, ics_url: str) -> bool:
             ).fetchone()
             is None
         )
+        has_settings = (
+            conn.execute(
+                "SELECT 1 FROM user_settings WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            is not None
+        )
         conn.execute(
             "INSERT OR REPLACE INTO users (user_id, ics_url) VALUES (?, ?)",
             (user_id, ics_url),
         )
-        if is_new:
-            conn.executemany(
-                "INSERT OR IGNORE INTO user_filters (user_id, word) VALUES (?, ?)",
-                [(user_id, w) for w in DEFAULT_FILTER_WORDS],
-            )
+        if not has_settings:
+            _apply_default_settings(conn, user_id)
     return is_new
 
 
@@ -309,19 +371,19 @@ def _ensure_settings_row(conn, user_id: int):
 
 
 def get_notify_times(user_id: int) -> list:
-    """定刻通知の時刻（'HH:MM' のリスト）。未設定なら既定値、オフなら空リスト"""
+    """定刻通知の時刻（'HH:MM' のリスト）。未設定・オフなら空リスト"""
     with _connect() as conn:
         row = conn.execute(
             "SELECT notify_times FROM user_settings WHERE user_id = ?", (user_id,)
         ).fetchone()
     if row is None or row[0] is None:
-        return list(DEFAULT_NOTIFY_TIMES)
+        return []
     return [t for t in row[0].split(",") if t]
 
 
 def set_notify_times(user_id: int, times: Optional[list]):
     """定刻通知の時刻を保存する。None=既定値に戻す、[]=オフ"""
-    value = None if times is None else ",".join(times)
+    value = _default_notify_value() if times is None else ",".join(times)
     with _connect() as conn:
         _ensure_settings_row(conn, user_id)
         conn.execute(
