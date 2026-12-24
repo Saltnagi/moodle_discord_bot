@@ -45,63 +45,46 @@ from single_instance import AlreadyRunningError, SingleInstanceLock
 
 log = logging.getLogger(__name__)
 
-
-# ログとデータディレクトリのセットアップ（DB初期化より先に）
-try:
-    import logging_setup
-    _log_dir = os.path.join(DATA_DIR, "logs")
-    logging_setup.setup_logging(_log_dir)
-except Exception:
-    logging.basicConfig(level=logging.INFO)
-
-# 設定が足りなければ、ここで原因を表示して終了する（DBを触る前に確認）
-TOKEN = require_token()
-require_allowed_hosts()
-
-# 多重起動の防止。DBに触れる前に取得し、プロセスが終わるまで保持する（終了時はOSが自動解放）
-os.makedirs(DATA_DIR, exist_ok=True)
-_instance_lock = SingleInstanceLock(LOCK_FILE)
-try:
-    _instance_lock.acquire()
-except AlreadyRunningError:
-    sys.exit("【エラー】すでに別のプロセスでBotが起動中です。二重起動を防ぐため終了します。")
-
-# DBから登録データをロード {user_id: ics_url}
-user_urls = database.init_db()
-
-# 許可ドメイン外のURLが登録されたままのユーザーを、ターミナルに知らせる（通知は届かなくなる）
-for _uid, _url in user_urls.items():
-    if moodle.check_url(_url) is not None:
-        log.warning(
-            "ユーザー %s の登録URLは許可されていない（https以外、または許可ドメイン外）ため、"
-            "通知されません。本人に `/url 登録` のやり直しを案内してください。",
-            _uid,
-        )
+# DBから登録データをロード {user_id: ics_url}（main()で初期化）
+user_urls: dict = {}
 
 # 定刻通知の取得・送信に失敗したユーザーの、次に再試行してよい時刻（メモリ上のみ）
 _digest_retry_at: dict = {}
 
 
 # --------------------------------------------------
-# 説明文（/使い方 と、初めてのDMで使う）
+# 説明文（/使い方・/開始 と、初めてのDMで使う）
 # --------------------------------------------------
+# 段階5で画像つきの段階表示に差し替えられるよう、ページ構造のデータとして保持する
+START_GUIDE_PAGES = [
+    {
+        "title": "【BotとのDMの開き方】",
+        "text": (
+            "__1__. この返信に表示されているBotのアイコンをタップします\n"
+            "__2__. 「メッセージ」を選んでBotとのDMを開きます\n"
+            "__3__. 開いたDMで `/登録` を実行します"
+        ),
+        "image_url": None,
+    }
+]
+
 # URL未登録のユーザーには「URLの登録」だけを案内し、登録できたら他のコマンドを案内する
 URL_GUIDE_TEXT = (
-    "**【Moodle通知Botの使い方】**\n"
+    "【Moodle通知Botの使い方】\n"
     "まずは、MoodleのカレンダーURLを登録しましょう。\n"
     "\n"
-    "**① カレンダーURLを取得する**\n"
-    "1. CNSのいずれかの授業から「e-ラーニング」を選び、Moodleへ移動します。\n"
-    "2. 右上のアイコンから「カレンダー」を選択します。\n"
-    "3. ページ下部にある「カレンダーをインポートまたはエクスポートする」を選択します。\n"
-    "4. そのページの「カレンダーをエクスポートする」を選択します。\n"
-    "5. 「エクスポートするイベント」は「すべてのイベント」、「期間」は「最近及び次の60日間」を選択します。\n"
-    "6. その状態で「カレンダーURLを取得する」を選択し、表示されたURLをコピーします。\n"
+    "【__1__. カレンダーURLを取得する】\n"
+    "__1__. CNSのいずれかの授業から「e-ラーニング」を選び、Moodleへ移動します。\n"
+    "__2__. 右上のアイコンから「カレンダー」を選択します。\n"
+    "__3__. ページ下部にある「カレンダーをインポートまたはエクスポートする」を選択します。\n"
+    "__4__. そのページの「カレンダーをエクスポートする」を選択します。\n"
+    "__5__. 「エクスポートするイベント」は「すべてのイベント」、「期間」は「最近及び次の__60__日間」を選択します。\n"
+    "__6__. その状態で「カレンダーURLを取得する」を選択し、表示されたURLをコピーします。\n"
     "\n"
-    "**② Botに登録する**\n"
-    "`/url 登録` を実行し、開いた入力欄にURLを貼り付けて送信します。\n"
+    "【__2__. Botに登録する】\n"
+    "BotとのDMで `/登録` を実行し、開いた入力欄にURLを貼り付けて送信します。\n"
     "\n"
-    "⚠️ このURLは**あなた専用の鍵**です。知られると、あなたの予定を他の人に見られてしまいます。"
+    "🔴 このURLは【あなた専用の鍵】です。知られると、あなたの予定を他の人に見られてしまいます。"
     "他の人には見せないでください。\n"
     "※登録できるのは、大学のMoodleのURL（https://〜）のみです。\n"
     "※登録が終わると、使えるコマンドの説明が表示されます。"
@@ -109,35 +92,38 @@ URL_GUIDE_TEXT = (
 
 # URL登録済みのユーザーには、URL登録以外のコマンドを案内する
 COMMANDS_GUIDE_TEXT = (
-    "**【Moodle通知Botの使い方】**\n"
-    "登録できました！以後は、新しい予定などを自動でお知らせします。\n"
-    "手動で確認したいときは `/moodle` を実行してください。\n"
+    "【Moodle通知Botの使い方】\n"
+    "登録できました。以後は、新しい予定などを自動でお知らせします。\n"
+    "手動で確認したいときはBotとのDMで `/予定` を実行してください。\n"
     "\n"
-    "**コマンド一覧**\n"
-    "・`/moodle` … 今後の予定を今すぐ確認します\n"
+    "【コマンド一覧（すべてBotとのDM専用）】\n"
+    "・`/予定` … 今後の予定を今すぐ確認します\n"
     "・`/フィルター 追加 <単語>` … 通知してほしい授業名や「課題」「小テスト」などの単語を登録します"
     "（`/フィルター 一覧` で確認、`/フィルター 削除` で削除）\n"
     "・`/除外 追加 <単語>` … 通知したくない単語を登録します（フィルターより優先されます）\n"
     "・`/期間 設定 <日数>` … 通知する予定を、今後◯日以内に絞ります（`/期間 解除` で解除）\n"
     "・`/通知時間 設定 <時刻>` … 毎日の定刻通知の時刻を変更します"
-    "（初期設定は 8:30 と 18:00。`/通知時間 オフ` で停止）\n"
+    "（初期設定は __08:30__ と __18:00__。`/通知時間 オフ` で停止）\n"
+    "・`/登録解除` … 登録したURLと設定を削除します\n"
     "\n"
-    "**届く通知**\n"
+    "【届く通知】\n"
     "・新しい予定が見つかったとき\n"
-    "・提出期限の1時間前\n"
-    "・毎日の定刻通知（今後1週間の予定のまとめ）\n"
+    "・提出期限の__1__時間前\n"
+    "・毎日の定刻通知（今後__1__週間の予定のまとめ）\n"
     "※時刻はすべて日本時間です。"
 )
 
 NEED_REGISTER_TEXT = (
-    "先に `/url 登録` で、MoodleのカレンダーURLを登録してください。\n"
+    "先に `/登録` で、MoodleのカレンダーURLを登録してください。\n"
     "取得方法は `/使い方` で確認できます。"
 )
 
 LEGACY_TEXT = (
     "コマンドの入力方法が変わりました。「!」ではなく、「/」を入力すると、"
-    "使えるコマンドの候補が表示されます。\n例: `/使い方`　`/moodle`"
+    "使えるコマンドの候補が表示されます。\n例: `/開始`　`/使い方`　`/登録`　`/予定`"
 )
+
+NOT_BOT_DM_TEXT = "BotとのDMで実行してください。手順は `/開始` で確認できます。"
 
 
 def help_texts(user_id: int) -> list:
@@ -251,13 +237,13 @@ async def handle_health_action(user_id: int, action: health_module.HealthAction)
     """
     if action == health_module.HealthAction.NOTIFY_INVALID:
         msg = (
-            "⚠️ **MoodleのカレンダーURLが無効になっている可能性があります。**\n"
+            "🔴 【MoodleのカレンダーURLが無効になっている可能性があります】\n"
             "しばらく通知が届かない場合は、Moodleでカレンダーのエクスポート用URLを"
-            "取得し直し、`/url 登録` で再登録してください。\n"
+            "取得し直し、BotとのDMで `/登録` を実行して再登録してください。\n"
             "（URLには認証トークンが含まれているため、Moodleのパスワード変更等で無効になることがあります）"
         )
     elif action == health_module.HealthAction.NOTIFY_RECOVERED:
-        msg = "✅ Moodleの通知を再開しました。"
+        msg = "🟢 Moodleの通知を再開しました。"
     else:
         return
 
@@ -390,12 +376,12 @@ class MoodleBot(discord.Client):
     async def setup_hook(self):
         # コマンドの変更があったときだけ、Discordへ再登録（同期）する
         stored = database.get_meta("commands_version")
-        # if SYNC_COMMANDS or stored != COMMANDS_VERSION:
-        synced = await self.tree.sync()
-        database.set_meta("commands_version", COMMANDS_VERSION)
-        log.info("スラッシュコマンドをDiscordに同期しました（%d件）", len(synced))
-        # else:
-        #     log.info("スラッシュコマンドは同期済みです（バージョン %s）", COMMANDS_VERSION)
+        if SYNC_COMMANDS or stored != COMMANDS_VERSION:
+            synced = await self.tree.sync()
+            database.set_meta("commands_version", COMMANDS_VERSION)
+            log.info("スラッシュコマンドをDiscordに同期しました（%d件）", len(synced))
+        else:
+            log.info("スラッシュコマンドは同期済みです（バージョン %s）", COMMANDS_VERSION)
 
         # 導入リンクをターミナルに表示する
         if self.application_id:
@@ -419,9 +405,34 @@ def everywhere(obj):
     return obj
 
 
+def dm_only(obj):
+    """コマンドをBotとの1対1のDMでのみ表示・使用できるようにする。"""
+    app_commands.allowed_installs(guilds=True, users=True)(obj)
+    app_commands.allowed_contexts(guilds=False, dms=True, private_channels=False)(obj)
+    return obj
+
+
 # --------------------------------------------------
-# 返信の共通処理
+# 返信・実行場所チェックの共通処理
 # --------------------------------------------------
+def is_bot_dm(interaction) -> bool:
+    """Botとの1対1のDMかどうかを判定する"""
+    if getattr(interaction, "guild_id", None) is not None:
+        return False
+    ctx = getattr(interaction, "context", None)
+    if ctx is not None:
+        return bool(getattr(ctx, "dm_channel", False))
+    return isinstance(getattr(interaction, "channel", None), discord.DMChannel)
+
+
+async def ensure_bot_dm(interaction) -> bool:
+    """Bot DMでなければ本人のみに案内を返してFalseを返す"""
+    if is_bot_dm(interaction):
+        return True
+    await send(interaction, NOT_BOT_DM_TEXT, ephemeral=True)
+    return False
+
+
 def use_ephemeral(interaction) -> bool:
     """返信を「自分にだけ見える形」にするか。
 
@@ -429,23 +440,31 @@ def use_ephemeral(interaction) -> bool:
     サーバーや他の人とのDMでは、予定の内容が他の人に見えないよう、自分にだけ見える形にする。
     判別できないときは、安全のため「自分にだけ見える形」にする。
     """
-    ctx = getattr(interaction, "context", None)
-    if ctx is not None and getattr(ctx, "dm_channel", False):
+    if is_bot_dm(interaction):
         return False
     return True
 
 
-async def send(interaction, text: str):
-    ephemeral = use_ephemeral(interaction)
+async def send(
+    interaction,
+    text: str,
+    *,
+    ephemeral: Optional[bool] = None,
+    view: Optional[discord.ui.View] = None,
+):
+    is_ephemeral = use_ephemeral(interaction) if ephemeral is None else ephemeral
+    kwargs = {"ephemeral": is_ephemeral}
+    if view is not None:
+        kwargs["view"] = view
     if interaction.response.is_done():
-        await interaction.followup.send(text, ephemeral=ephemeral)
+        await interaction.followup.send(text, **kwargs)
     else:
-        await interaction.response.send_message(text, ephemeral=ephemeral)
+        await interaction.response.send_message(text, **kwargs)
 
 
-async def send_all(interaction, texts: list):
+async def send_all(interaction, texts: list, *, ephemeral: Optional[bool] = None):
     for text in texts:
-        await send(interaction, text)
+        await send(interaction, text, ephemeral=ephemeral)
 
 
 # --------------------------------------------------
@@ -455,39 +474,82 @@ def _guard(user_id: int) -> Optional[str]:
     return None if user_id in user_urls else NEED_REGISTER_TEXT
 
 
-# ---- URL ----
+# ---- 開始・登録・登録解除 ----
+def start_response_text(user_id: int, in_bot_dm: bool) -> str:
+    """/開始 の返答文を返す。Bot DM外ならSTART_GUIDE_PAGES、Bot DM内なら登録状態を案内。"""
+    if not in_bot_dm:
+        page = START_GUIDE_PAGES[0]
+        return f"{page['title']}\n{page['text']}"
+    if user_id in user_urls:
+        return (
+            "🟢 すでにMoodleのカレンダーURLは登録済みです。\n"
+            "詳しい使い方は `/使い方` で確認できます。予定を今すぐ見るには `/予定` を実行してください。"
+        )
+    return (
+        "⚪ まだMoodleのカレンダーURLが登録されていません。\n"
+        "このDMで `/登録` を実行してURLを登録してください。取得方法は `/使い方` で確認できます。"
+    )
+
+
+def format_initial_settings_summary(user_id: int) -> str:
+    """初回登録時にDBへ保存された初期設定の要約文を返す"""
+    times = database.get_notify_times(user_id)
+    times_str = " / ".join(f"__{t}__" for t in times) if times else "オフ"
+    period = database.get_period_days(user_id)
+    period_str = f"今後 __{period}__ 日以内" if period else "制限なし"
+    excludes = database.get_exclude_words(user_id)
+    excludes_str = "、".join(excludes) if excludes else "なし"
+    filters = database.get_filter_words(user_id)
+    filters_str = "、".join(filters) if filters else "なし（すべての予定が対象）"
+    return (
+        "【初期設定を保存しました】\n"
+        f"・定刻通知: 毎日 {times_str}（日本時間）\n"
+        f"・通知期間: {period_str}\n"
+        f"・除外ワード: {excludes_str}\n"
+        f"・フィルター: {filters_str}\n"
+        "※あとから `/通知時間` `/期間` `/除外` `/フィルター` で変更できます。"
+    )
+
+
+def has_research_consent(user_id: int) -> bool:
+    """段階4で実装する研究協力同意判定のフック（段階2では常にFalse）"""
+    return False
+
+
+def delete_research_data(user_id: int) -> None:
+    """段階4で実装する研究データ削除のフック"""
+    return None
+
+
 def register_url(user_id: int, url: str) -> tuple:
     """URLを検査して登録する。戻り値: (成功したか, 返信文, 新規ユーザーか)"""
     url = (url or "").strip()
     problem = moodle.check_url(url)
     if problem:
         # 入力されたURL（認証トークン入り）は返信に含めない
-        return False, f"❌ {problem}\n取得方法は `/使い方` で確認できます。", False
+        return False, f"🔴 {problem}\n取得方法は `/使い方` で確認できます。", False
     user_urls[user_id] = url
     is_new = database.save_user_url(user_id, url)
     database.clear_dm_block(user_id)  # 本人が操作してきたので、DM拒否中の記録は解除する
     health_module.reset(user_id)  # URL更新でヘルス状態をリセット
     message = (
-        "✅ MoodleのカレンダーURLを登録しました！"
+        "🟢 MoodleのカレンダーURLを登録しました。"
         if is_new
-        else "✅ MoodleのカレンダーURLを更新しました！"
+        else "🟢 MoodleのカレンダーURLを更新しました。"
     )
     return True, message, is_new
 
 
-def url_status_text(user_id: int) -> str:
-    if user_id in user_urls:
-        return "✅ MoodleのカレンダーURLは登録済みです。\n更新する場合は `/url 登録` を実行してください。"
-    return "❌ URLが登録されていません。\n`/url 登録` で登録してください。取得方法は `/使い方` で確認できます。"
-
-
-def url_delete_text(user_id: int) -> str:
+def unregister_user(user_id: int, *, delete_research: bool = False) -> bool:
+    """ユーザー登録と関連データを削除する。未登録ならFalse"""
     if user_id not in user_urls:
-        return "登録されているURLはありません。"
+        return False
     del user_urls[user_id]
     database.delete_user_url(user_id)  # フィルター・設定・通知履歴なども削除される（user_healthも含む）
     health_module.reset(user_id)  # メモリ上のヘルス状態もリセット
-    return "🗑️ 登録されていたURLと各種設定を削除しました。"
+    if delete_research:
+        delete_research_data(user_id)
+    return True
 
 
 # ---- フィルター／除外ワード ----
@@ -507,24 +569,24 @@ class WordKind:
 
 FILTER_KIND = WordKind(
     cmd="フィルター",
-    header="**【あなたの通知フィルター設定】**",
-    mark="✅",
+    header="【あなたの通知フィルター設定】",
+    mark="🟢",
     empty_text=(
-        "現在、フィルターは未設定です。**すべての予定**が通知・表示されます。\n"
+        "現在、フィルターは未設定です。【すべての予定】が通知・表示されます。\n"
         "※絞り込む場合: `/フィルター 追加 <単語>`"
     ),
     notes="\n※すべて削除すると、全予定が通知されます",
     get=database.get_filter_words,
     add=database.add_filter_word,
     delete=database.delete_filter_word,
-    added="フィルターに「**{word}**」を追加しました！✅",
-    removed="フィルターから「**{word}**」を削除しました。❌",
+    added="🟢 フィルターに「{word}」を追加しました。",
+    removed="⚪ フィルターから「{word}」を削除しました。",
 )
 
 EXCLUDE_KIND = WordKind(
     cmd="除外",
-    header="**【あなたの除外ワード設定】**",
-    mark="🚫",
+    header="【あなたの除外ワード設定】",
+    mark="🔴",
     empty_text=(
         "現在、除外ワードは設定されていません。\n"
         "※追加する場合: `/除外 追加 <単語>`"
@@ -533,8 +595,8 @@ EXCLUDE_KIND = WordKind(
     get=database.get_exclude_words,
     add=database.add_exclude_word,
     delete=database.delete_exclude_word,
-    added="除外ワードに「**{word}**」を追加しました！🚫",
-    removed="除外ワードから「**{word}**」を削除しました。",
+    added="🟢 除外ワードに「{word}」を追加しました。",
+    removed="⚪ 除外ワードから「{word}」を削除しました。",
 )
 
 
@@ -559,14 +621,14 @@ def add_word_text(kind: WordKind, user_id: int, word: str) -> str:
     word = (word or "").strip()
     problem = validate_word(word)
     if problem:
-        return f"❌ {problem}"
+        return f"🔴 {problem}"
     words = kind.get(user_id)
     # 大文字小文字・全角半角の違いだけの重複は登録しない
     if any(moodle.normalize_text(w) == moodle.normalize_text(word) for w in words):
         return f"「{word}」は既に登録されています。"
     if len(words) >= MAX_WORDS_PER_LIST:
         return (
-            f"❌ 登録できるのは最大{MAX_WORDS_PER_LIST}個までです。"
+            f"🔴 登録できるのは最大 __{MAX_WORDS_PER_LIST}__ 個までです。"
             f"不要なものを `/{kind.cmd} 削除` で削除してから追加してください。"
         )
     kind.add(user_id, word)
@@ -605,15 +667,16 @@ def notify_time_text(user_id: int) -> str:
     period = database.get_period_days(user_id)
     days = min(period, DIGEST_MAX_DAYS) if period else DIGEST_MAX_DAYS
     if current:
+        times_str = " / ".join(f"__{t}__" for t in current)
         head = (
-            f"**【定刻通知の設定】**\n毎日 {' / '.join(current)} に、"
-            f"今後{days}日間の予定一覧をお知らせします。\n"
+            f"【定刻通知の設定】\n毎日 {times_str} に、"
+            f"今後 __{days}__ 日間の予定一覧をお知らせします。\n"
         )
     else:
-        head = "**【定刻通知の設定】**\n現在、定刻通知は**オフ**です。\n"
+        head = "【定刻通知の設定】\n現在、定刻通知は【オフ】です。\n"
     return (
         head
-        + f"\n※変更: `/通知時間 設定`（最大{MAX_NOTIFY_TIMES}つ。例: 8:30 18:00）"
+        + f"\n※変更: `/通知時間 設定`（最大 __{MAX_NOTIFY_TIMES}__ つ。例: 8:30 18:00）"
         + "\n※停止: `/通知時間 オフ`　初期設定に戻す: `/通知時間 初期化`"
         + "\n※時刻は日本時間です。対象の予定が1件もない時は送信されません。"
     )
@@ -635,7 +698,8 @@ def set_notify_times_text(user_id: int, raw: str) -> str:
     if len(unique) > MAX_NOTIFY_TIMES:
         return f"登録できる時刻は最大{MAX_NOTIFY_TIMES}つまでです。"
     database.set_notify_times(user_id, unique)
-    return f"定刻通知を毎日 {' / '.join(unique)} に設定しました！⏰"
+    times_str = " / ".join(f"__{t}__" for t in unique)
+    return f"🟢 定刻通知を毎日 {times_str} に設定しました。"
 
 
 def notify_time_off_text(user_id: int) -> str:
@@ -668,11 +732,11 @@ def period_text(user_id: int) -> str:
     days = database.get_period_days(user_id)
     if days:
         return (
-            f"通知する予定の期間: **今後{days}日以内**\n"
+            f"通知する予定の期間: 今後 __{days}__ 日以内\n"
             "※変更: `/期間 設定`　解除: `/期間 解除`" + _PERIOD_NOTE
         )
     return (
-        "通知する予定の期間: **制限なし**（カレンダーにある今後の予定すべて）\n"
+        "通知する予定の期間: 【制限なし】（カレンダーにある今後の予定すべて）\n"
         "※絞り込む場合: `/期間 設定`（例: 7日）" + _PERIOD_NOTE
     )
 
@@ -684,7 +748,7 @@ def set_period_text(user_id: int, days) -> str:
     if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 365:
         return "日数は1〜365の数字で指定してください。\n例: 7"
     database.set_period_days(user_id, days)
-    return f"通知する予定を**今後{days}日以内**に絞りました！📆" + _PERIOD_NOTE
+    return f"🟢 通知する予定を今後 __{days}__ 日以内に絞りました。" + _PERIOD_NOTE
 
 
 def clear_period_text(user_id: int) -> str:
@@ -725,24 +789,6 @@ async def deliver_chunks(user_id: int, chunks: list[str], now: datetime.datetime
 
 async def deliver(user_id: int, header: str, lines: list, now: datetime.datetime) -> bool:
     return await deliver_chunks(user_id, chunk_lines(header, lines), now)
-
-
-async def verify_dm(interaction):
-    """URL登録のとき、BotからこのユーザーへDMを送れるかを確認する（通知はDMで届くため）"""
-    ctx = getattr(interaction, "context", None)
-    if ctx is not None and getattr(ctx, "dm_channel", False):
-        return  # Botとの個人DMで操作中なら、DMは届くと分かっている
-    try:
-        await interaction.user.send("✅ 通知の受信テストです。今後の通知は、このDMに届きます。")
-    except discord.Forbidden:
-        await send(
-            interaction,
-            "⚠️ BotからあなたへDMを送れませんでした。通知はDMで届くため、"
-            "DMの受信設定（サーバーメンバーからのDMを許可する、など）を確認してから、"
-            "もう一度 `/url 登録` を実行してください。",
-        )
-    except Exception as e:
-        log.warning("登録時のDM確認に失敗: %s", redact(str(e)))
 
 
 # --------------------------------------------------
@@ -1007,47 +1053,50 @@ async def on_message(message):
 # スラッシュコマンド
 # --------------------------------------------------
 @everywhere
+@tree.command(name="開始", description="BotとのDMの開き方を確認します")
+async def cmd_start(interaction: discord.Interaction):
+    text = start_response_text(interaction.user.id, is_bot_dm(interaction))
+    await send(interaction, text, ephemeral=True)
+
+
+@everywhere
 @tree.command(name="使い方", description="Botの使い方を表示します")
 async def cmd_help(interaction: discord.Interaction):
     await send_all(interaction, help_texts(interaction.user.id))
 
 
-@everywhere
-@tree.command(name="help", description="Botの使い方を表示します（/使い方 と同じ）")
-async def cmd_help_en(interaction: discord.Interaction):
-    await send_all(interaction, help_texts(interaction.user.id))
-
-
-@everywhere
-@tree.command(name="moodle", description="今後の予定を今すぐ確認します")
-async def cmd_moodle(interaction: discord.Interaction):
+@dm_only
+@tree.command(name="予定", description="今後の予定を今すぐ確認します（Bot DM専用）")
+async def cmd_schedule(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
     user_id = interaction.user.id
     url = user_urls.get(user_id)
     if not url:
-        await send(interaction, NEED_REGISTER_TEXT)
+        await send(interaction, NEED_REGISTER_TEXT, ephemeral=True)
         return
 
-    # 取得に時間がかかることがあるので、いったん「処理中」にしてから返信する
-    await interaction.response.defer(ephemeral=use_ephemeral(interaction), thinking=True)
+    # 取得に時間がかかることがあるので、いったん「処理中」にしてから本人のみに返信する
+    await interaction.response.defer(ephemeral=True, thinking=True)
 
     prefs = load_prefs(user_id)
     try:
         result = await fetch_for_user(url, prefs)
     except moodle.MoodleError as e:
         # 手動コマンドなので、失敗はその場で本人に伝える
-        await send(interaction, f"❌ {e}")
+        await send(interaction, f"🔴 {e}", ephemeral=True)
         return
 
     if not result.events:
-        await send(interaction, explain_empty(result, prefs))
+        await send(interaction, explain_empty(result, prefs), ephemeral=True)
         return
     now = datetime.datetime.now(moodle.JST)
     chunks = moodle.format_events(result.events, now, header="【Moodle 予定一覧】")
     for chunk in chunks:
-        await send(interaction, chunk)
+        await send(interaction, chunk, ephemeral=True)
 
 
-# ---- /url ----
+# ---- /登録・/登録解除 ----
 class UrlModal(discord.ui.Modal, title="MoodleカレンダーURLの登録"):
     """URLを入力するポップアップ。入力内容は他の人に見えない。"""
 
@@ -1058,63 +1107,132 @@ class UrlModal(discord.ui.Modal, title="MoodleカレンダーURLの登録"):
     )
 
     async def on_submit(self, interaction: discord.Interaction):
+        if not await ensure_bot_dm(interaction):
+            return
         ok, message, is_new = register_url(interaction.user.id, self.url.value)
         await send(interaction, message)
         if not ok:
             return
-        await verify_dm(interaction)
         if is_new:
-            # URL登録が正しくできたので、使えるコマンドを案内する
+            await send(interaction, format_initial_settings_summary(interaction.user.id))
             await send(interaction, COMMANDS_GUIDE_TEXT)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         log_unexpected("URL登録", error)
         try:
-            await send(interaction, "⚠️ 予期しないエラーが発生しました。もう一度お試しください。")
+            await send(interaction, "🔴 予期しないエラーが発生しました。もう一度お試しください。", ephemeral=True)
         except Exception:
             pass
 
 
-url_group = everywhere(
-    app_commands.Group(name="url", description="MoodleのカレンダーURLの登録・確認・削除")
-)
-
-
-@url_group.command(name="登録", description="MoodleのカレンダーURLを登録・更新します（入力欄が開きます）")
-async def cmd_url_register(interaction: discord.Interaction):
+@dm_only
+@tree.command(name="登録", description="MoodleのカレンダーURLを登録・更新します（Bot DM専用）")
+async def cmd_register(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
     await interaction.response.send_modal(UrlModal())
 
 
-@url_group.command(name="確認", description="URLが登録済みかを確認します")
-async def cmd_url_status(interaction: discord.Interaction):
-    await send(interaction, url_status_text(interaction.user.id))
+class UnregisterView(discord.ui.View):
+    """登録解除の確認ボタン"""
+
+    def __init__(self, user_id: int, *, has_consent: bool = False):
+        super().__init__(timeout=180)
+        self.user_id = user_id
+
+        btn_unregister = discord.ui.Button(
+            label="解除する",
+            style=discord.ButtonStyle.danger,
+        )
+        btn_unregister.callback = self._on_unregister
+        self.add_item(btn_unregister)
+
+        if has_consent:
+            btn_unregister_all = discord.ui.Button(
+                label="研究データも削除して解除する",
+                style=discord.ButtonStyle.danger,
+            )
+            btn_unregister_all.callback = self._on_unregister_with_research
+            self.add_item(btn_unregister_all)
+
+        btn_cancel = discord.ui.Button(
+            label="やめる",
+            style=discord.ButtonStyle.secondary,
+        )
+        btn_cancel.callback = self._on_cancel
+        self.add_item(btn_cancel)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("他の人の操作ボタンは使えません。", ephemeral=True)
+            return False
+        return True
+
+    async def _on_unregister(self, interaction: discord.Interaction):
+        deleted = unregister_user(self.user_id, delete_research=False)
+        msg = (
+            "🟢 登録されていたURLと各種設定を削除しました。"
+            if deleted
+            else "⚪ 登録されているURLはありません。"
+        )
+        await interaction.response.edit_message(content=msg, view=None)
+
+    async def _on_unregister_with_research(self, interaction: discord.Interaction):
+        deleted = unregister_user(self.user_id, delete_research=True)
+        msg = (
+            "🟢 登録されていたURL・設定・研究データを削除しました。"
+            if deleted
+            else "⚪ 登録されているURLはありません。"
+        )
+        await interaction.response.edit_message(content=msg, view=None)
+
+    async def _on_cancel(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(content="⚪ 登録解除を取り消しました。", view=None)
 
 
-@url_group.command(name="削除", description="登録したURLと、すべての設定・通知履歴を削除します")
-async def cmd_url_delete(interaction: discord.Interaction):
-    await send(interaction, url_delete_text(interaction.user.id))
+@dm_only
+@tree.command(name="登録解除", description="登録したURLと設定を削除します（Bot DM専用）")
+async def cmd_unregister(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
+    user_id = interaction.user.id
+    if user_id not in user_urls:
+        await send(interaction, "登録されているURLはありません。")
+        return
+    view = UnregisterView(user_id, has_consent=has_research_consent(user_id))
+    await send(
+        interaction,
+        "【登録解除の確認】\n登録されているMoodleのカレンダーURL、各種設定、通知履歴を削除します。よろしいですか？",
+        view=view,
+    )
 
 
 # ---- /フィルター ----
-filter_group = everywhere(
+filter_group = dm_only(
     app_commands.Group(name="フィルター", description="通知する予定のキーワード（未設定なら全予定）")
 )
 
 
 @filter_group.command(name="一覧", description="登録中のフィルターを表示します")
 async def cmd_filter_list(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, words_list_text(FILTER_KIND, interaction.user.id))
 
 
 @filter_group.command(name="追加", description="その単語を含む予定だけを通知します")
 @app_commands.describe(単語="授業名や「課題」「小テスト」など（50文字まで）")
 async def cmd_filter_add(interaction: discord.Interaction, 単語: str):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, add_word_text(FILTER_KIND, interaction.user.id, 単語))
 
 
 @filter_group.command(name="削除", description="フィルターの単語を削除します")
 @app_commands.describe(単語="削除する単語")
 async def cmd_filter_delete(interaction: discord.Interaction, 単語: str):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, delete_word_text(FILTER_KIND, interaction.user.id, 単語))
 
 
@@ -1125,25 +1243,31 @@ async def ac_filter_delete(interaction: discord.Interaction, current: str):
 
 
 # ---- /除外 ----
-exclude_group = everywhere(
+exclude_group = dm_only(
     app_commands.Group(name="除外", description="通知しない予定のキーワード（フィルターより優先）")
 )
 
 
 @exclude_group.command(name="一覧", description="登録中の除外ワードを表示します")
 async def cmd_exclude_list(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, words_list_text(EXCLUDE_KIND, interaction.user.id))
 
 
 @exclude_group.command(name="追加", description="その単語を含む予定を通知しません")
 @app_commands.describe(単語="通知したくない単語（50文字まで）")
 async def cmd_exclude_add(interaction: discord.Interaction, 単語: str):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, add_word_text(EXCLUDE_KIND, interaction.user.id, 単語))
 
 
 @exclude_group.command(name="削除", description="除外ワードを削除します")
 @app_commands.describe(単語="削除する単語")
 async def cmd_exclude_delete(interaction: discord.Interaction, 単語: str):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, delete_word_text(EXCLUDE_KIND, interaction.user.id, 単語))
 
 
@@ -1154,55 +1278,69 @@ async def ac_exclude_delete(interaction: discord.Interaction, current: str):
 
 
 # ---- /通知時間 ----
-notify_group = everywhere(
+notify_group = dm_only(
     app_commands.Group(name="通知時間", description="毎日の定刻通知（予定のまとめ）の時刻")
 )
 
 
 @notify_group.command(name="確認", description="現在の定刻通知の設定を表示します")
 async def cmd_notify_show(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, notify_time_text(interaction.user.id))
 
 
 @notify_group.command(name="設定", description="定刻通知の時刻を変更します（最大4つ）")
 @app_commands.describe(時刻="例: 8:30 18:00 （複数はスペース区切り・日本時間）")
 async def cmd_notify_set(interaction: discord.Interaction, 時刻: str):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, set_notify_times_text(interaction.user.id, 時刻))
 
 
 @notify_group.command(name="オフ", description="毎日の定刻通知を止めます")
 async def cmd_notify_off(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, notify_time_off_text(interaction.user.id))
 
 
 @notify_group.command(name="初期化", description="定刻通知を初期設定（8:30 / 18:00）に戻します")
 async def cmd_notify_reset(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, notify_time_reset_text(interaction.user.id))
 
 
 # ---- /期間 ----
-period_group = everywhere(
+period_group = dm_only(
     app_commands.Group(name="期間", description="通知する予定の期間（今後何日以内か）")
 )
 
 
 @period_group.command(name="確認", description="現在の期間の設定を表示します")
 async def cmd_period_show(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, period_text(interaction.user.id))
 
 
 @period_group.command(name="設定", description="通知する予定を、今後◯日以内に絞ります")
 @app_commands.describe(日数="今後何日以内か（1〜365）")
 async def cmd_period_set(interaction: discord.Interaction, 日数: app_commands.Range[int, 1, 365]):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, set_period_text(interaction.user.id, 日数))
 
 
 @period_group.command(name="解除", description="期間の制限をなくします")
 async def cmd_period_clear(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
     await send(interaction, clear_period_text(interaction.user.id))
 
 
-for _group in (url_group, filter_group, exclude_group, notify_group, period_group):
+for _group in (filter_group, exclude_group, notify_group, period_group):
     tree.add_command(_group)
 
 
@@ -1213,15 +1351,51 @@ async def on_app_command_error(interaction: discord.Interaction, error):
     name = getattr(getattr(interaction, "command", None), "qualified_name", "?")
     log_unexpected(f"コマンド /{name}（ユーザー {interaction.user.id}）", error)
     try:
-        await send(interaction, "⚠️ 予期しないエラーが発生しました。時間をおいて、もう一度お試しください。")
+        await send(interaction, "🔴 予期しないエラーが発生しました。時間をおいて、もう一度お試しください。", ephemeral=True)
     except Exception:
         pass
 
 
-try:
-    bot.run(TOKEN)
-except discord.LoginFailure:
-    sys.exit(
-        "【エラー】DISCORD_TOKEN が無効です。\n"
-        "Discord Developer Portal でトークンを再発行し、.env を更新してください。"
-    )
+def main() -> None:
+    """Bot起動エントリーポイント"""
+    try:
+        import logging_setup
+        _log_dir = os.path.join(DATA_DIR, "logs")
+        logging_setup.setup_logging(_log_dir)
+    except Exception:
+        logging.basicConfig(level=logging.INFO)
+
+    token = require_token()
+    require_allowed_hosts()
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+    instance_lock = SingleInstanceLock(LOCK_FILE)
+    try:
+        instance_lock.acquire()
+    except AlreadyRunningError:
+        sys.exit("【エラー】すでに別のプロセスでBotが起動中です。二重起動を防ぐため終了します。")
+
+    user_urls.clear()
+    user_urls.update(database.init_db())
+
+    for _uid, _url in user_urls.items():
+        if moodle.check_url(_url) is not None:
+            log.warning(
+                "ユーザー %s の登録URLは許可されていない（https以外、または許可ドメイン外）ため、"
+                "通知されません。本人に `/登録` のやり直しを案内してください。",
+                _uid,
+            )
+
+    try:
+        bot.run(token)
+    except discord.LoginFailure:
+        sys.exit(
+            "【エラー】DISCORD_TOKEN が無効です。\n"
+            "Discord Developer Portal でトークンを再発行し、.env を更新してください。"
+        )
+    finally:
+        instance_lock.release()
+
+
+if __name__ == "__main__":
+    main()

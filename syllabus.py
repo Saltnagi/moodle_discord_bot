@@ -105,8 +105,8 @@ class SyllabusHealth:
                 )
                 if not self._pending_alert:
                     self._pending_alert = (
-                        f"⚠️ **【管理者アラート】シラバス解析エラー**\n"
-                        f"シラバスの解析失敗が連続 {self._consecutive_parse_failures} 件に達しました。\n"
+                        f"🔴 【管理者アラート】シラバス解析エラー\n"
+                        f"シラバスの解析失敗が連続 __{self._consecutive_parse_failures}__ 件に達しました。\n"
                         f"シラバスサイトのHTML構造や仕様が変更された可能性があります。ログを確認してください。"
                     )
 

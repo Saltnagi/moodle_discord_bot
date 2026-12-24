@@ -406,7 +406,7 @@ def fetch_ics_limited(
             log.warning("許可されていないURLへのアクセスをブロックしました")
             raise MoodleError(
                 "登録されているURLは許可されていません。"
-                "`/url 登録` で、大学のMoodleのカレンダーURLを登録し直してください。",
+                "`/登録` で、大学のMoodleのカレンダーURLを登録し直してください。",
                 FailureKind.INVALID,
             )
 
@@ -449,7 +449,7 @@ def fetch_ics_limited(
             log.warning("Moodleが HTTP %s を返しました (無効なURL/トークン)", status)
             raise MoodleError(
                 f"カレンダーURLが無効か、アクセス権がありません (HTTP {status})。"
-                "`/url 登録` で再登録してください。",
+                "`/登録` で再登録してください。",
                 FailureKind.INVALID,
             )
         elif status == 429 or 500 <= status <= 599:
