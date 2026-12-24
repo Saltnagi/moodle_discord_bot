@@ -17,9 +17,11 @@ from discord.ext import tasks
 import database
 import health as health_module
 import moodle
+import research
 import syllabus
 from config import (
     ADMIN_USER_ID,
+    ADMIN_USER_IDS,
     CHECK_INTERVAL_MINUTES,
     COMMANDS_VERSION,
     DATA_DIR,
@@ -34,10 +36,19 @@ from config import (
     MAX_WORD_LENGTH,
     MAX_WORDS_PER_LIST,
     REMINDER_BEFORE_MINUTES,
+    RESEARCH_CONSENT_TEXT,
+    RESEARCH_CONSENT_VERSION,
+    RESEARCH_INFO_URL,
+    RESEARCH_MODE_ENABLED,
     RETENTION_DAYS,
     STATUS_MESSAGE,
+    SURVEY_2WEEK_URL,
+    SURVEY_ENTRY_URL,
+    SURVEY_TERM_DATES,
+    SURVEY_TERM_URL,
     SYNC_COMMANDS,
     require_allowed_hosts,
+    require_research_config,
     require_token,
 )
 from errors import MoodleError
@@ -282,10 +293,14 @@ async def fetch_for_user_with_health(
         # 自動処理なので、エラーそのものはDMせずログにだけ出す（メンテナンス中の連投防止）
         log.warning("ユーザー %s の取得に失敗 (%s): %s", user_id, e.kind.value, e)
         action = health_module.record_failure(user_id, e.kind, now_utc)
+        if action == health_module.HealthAction.NOTIFY_INVALID:
+            research.record_event(user_id, "url_invalid")
         await handle_health_action(user_id, action)
         return None
 
     action = health_module.record_success(user_id, now_utc)
+    if action == health_module.HealthAction.NOTIFY_RECOVERED:
+        research.record_event(user_id, "url_recovered")
     await handle_health_action(user_id, action)
     return result
 
@@ -383,8 +398,9 @@ class MoodleBot(discord.Client):
         else:
             log.info("スラッシュコマンドは同期済みです（バージョン %s）", COMMANDS_VERSION)
 
-        # 永続ビューを登録（再起動後もセレクトメニューを受け取れるようにする）
+        # 永続ビューを登録（再起動後もセレクトメニュー・同意ボタンを受け取れるようにする）
         self.add_view(SubmitSelectView())
+        self.add_view(ResearchConsentView())
 
         # 導入リンクをターミナルに表示する
         if self.application_id:
@@ -515,13 +531,14 @@ def format_initial_settings_summary(user_id: int) -> str:
 
 
 def has_research_consent(user_id: int) -> bool:
-    """段階4で実装する研究協力同意判定のフック（段階2では常にFalse）"""
-    return False
+    """研究協力に現行バージョンで同意済みか"""
+    return research.is_user_agreed(user_id)
 
 
 def delete_research_data(user_id: int) -> None:
-    """段階4で実装する研究データ削除のフック"""
-    return None
+    """該当ユーザーの仮名IDに紐づく研究データを削除する"""
+    pid = research.compute_pid(user_id)
+    database.delete_research_data_by_pid(user_id, pid)
 
 
 def register_url(user_id: int, url: str) -> tuple:
@@ -535,6 +552,7 @@ def register_url(user_id: int, url: str) -> tuple:
     is_new = database.save_user_url(user_id, url)
     database.clear_dm_block(user_id)  # 本人が操作してきたので、DM拒否中の記録は解除する
     health_module.reset(user_id)  # URL更新でヘルス状態をリセット
+    research.record_event(user_id, "register", first=is_new)
     message = (
         "🟢 MoodleのカレンダーURLを登録しました。"
         if is_new
@@ -547,6 +565,7 @@ def unregister_user(user_id: int, *, delete_research: bool = False) -> bool:
     """ユーザー登録と関連データを削除する。未登録ならFalse"""
     if user_id not in user_urls:
         return False
+    research.record_event(user_id, "unregister")
     del user_urls[user_id]
     database.delete_user_url(user_id)  # フィルター・設定・通知履歴なども削除される（user_healthも含む）
     health_module.reset(user_id)  # メモリ上のヘルス状態もリセット
@@ -1150,6 +1169,8 @@ async def on_ready():
         scheduled_digest.start()
     if not daily_maintenance.is_running():
         daily_maintenance.start()
+    if RESEARCH_MODE_ENABLED and not daily_survey_check.is_running():
+        daily_survey_check.start()
 
 
 @bot.event
@@ -1254,6 +1275,8 @@ class UrlModal(discord.ui.Modal, title="MoodleカレンダーURLの登録"):
         if is_new:
             await send(interaction, format_initial_settings_summary(interaction.user.id))
             await send(interaction, COMMANDS_GUIDE_TEXT)
+        if RESEARCH_MODE_ENABLED and should_prompt_research_consent(interaction.user.id):
+            await send(interaction, research_consent_message(), view=ResearchConsentView())
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         log_unexpected("URL登録", error)
@@ -1703,7 +1726,236 @@ async def cmd_submitted_remove(interaction: discord.Interaction):
     )
 
 
-for _group in (filter_group, exclude_group, notify_group, period_group, submitted_group):
+# --------------------------------------------------
+# 研究用機能（同意フロー・/研究協力・/管理・アンケート送信）
+# --------------------------------------------------
+def should_prompt_research_consent(user_id: int) -> bool:
+    """研究モード有効時、未回答またはバージョン更新後の再同意が必要ならTrue"""
+    if not RESEARCH_MODE_ENABLED:
+        return False
+    row = database.get_research_consent(user_id)
+    if row is None:
+        return True
+    return row["status"] == "agreed" and row["version"] != RESEARCH_CONSENT_VERSION
+
+
+def research_consent_message() -> str:
+    info_url = RESEARCH_INFO_URL.strip() or "（準備中）"
+    return RESEARCH_CONSENT_TEXT.format(RESEARCH_INFO_URL=info_url)
+
+
+def format_survey_url(template: str, user_id: int) -> str:
+    if not template:
+        return ""
+    pid = research.compute_pid(user_id)
+    return template.replace("{pid}", pid)
+
+
+class ResearchConsentView(discord.ui.View):
+    """研究協力の同意ボタン（永続ビュー）"""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+        agree_btn = discord.ui.Button(
+            label="協力する",
+            style=discord.ButtonStyle.success,
+            custom_id="research_consent_agree_v1",
+        )
+        agree_btn.callback = self._on_agree
+        decline_btn = discord.ui.Button(
+            label="協力しない",
+            style=discord.ButtonStyle.secondary,
+            custom_id="research_consent_decline_v1",
+        )
+        decline_btn.callback = self._on_decline
+        self.add_item(agree_btn)
+        self.add_item(decline_btn)
+
+    async def _on_agree(self, interaction: discord.Interaction):
+        if not RESEARCH_MODE_ENABLED:
+            await interaction.response.send_message("⚪ 現在、研究協力の受付は停止しています。", ephemeral=True)
+            return
+        uid = interaction.user.id
+        database.set_research_consent(uid, "agreed", RESEARCH_CONSENT_VERSION)
+        research.record_event(uid, "consent_change", status="agreed")
+        msg = "🟢 研究へのご協力に同意いただき、ありがとうございます。"
+        if SURVEY_ENTRY_URL and not database.has_survey_sent(uid, "entry"):
+            url = format_survey_url(SURVEY_ENTRY_URL, uid)
+            msg += f"\n\n【利用開始時アンケートのお願い】\n{url}"
+            database.mark_survey_sent(uid, "entry")
+            research.record_event(uid, "survey_sent", key="entry")
+        await interaction.response.send_message(msg, ephemeral=True)
+
+    async def _on_decline(self, interaction: discord.Interaction):
+        if not RESEARCH_MODE_ENABLED:
+            await interaction.response.send_message("⚪ 現在、研究協力の受付は停止しています。", ephemeral=True)
+            return
+        uid = interaction.user.id
+        database.set_research_consent(uid, "declined", RESEARCH_CONSENT_VERSION)
+        await interaction.response.send_message(
+            "⚪ 承知しました。研究データの記録は行いません。Botの機能はすべてそのままご利用いただけます。",
+            ephemeral=True,
+        )
+
+
+class WithdrawConfirmView(discord.ui.View):
+    """研究協力撤回時の過去データ削除確認"""
+
+    def __init__(self, user_id: int):
+        super().__init__(timeout=180)
+        self.user_id = user_id
+        del_btn = discord.ui.Button(label="削除する", style=discord.ButtonStyle.danger)
+        del_btn.callback = self._on_delete
+        keep_btn = discord.ui.Button(label="残す", style=discord.ButtonStyle.secondary)
+        keep_btn.callback = self._on_keep
+        self.add_item(del_btn)
+        self.add_item(keep_btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("他の人の操作ボタンは使えません。", ephemeral=True)
+            return False
+        return True
+
+    async def _on_delete(self, interaction: discord.Interaction):
+        delete_research_data(self.user_id)
+        await interaction.response.edit_message(
+            content="🟢 研究への協力を撤回し、過去の研究データを削除しました。",
+            view=None,
+        )
+
+    async def _on_keep(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(
+            content="⚪ 研究への協力を撤回し、今後の記録を停止しました（過去データは仮名のまま保持されます）。",
+            view=None,
+        )
+
+
+_survey_failures: dict[tuple[int, str], int] = {}
+
+
+async def run_survey_dispatch(now_utc: Optional[datetime.datetime] = None) -> int:
+    """同意済みユーザーへのアンケート送信判定・送信を実行し、送信件数を返す"""
+    if not RESEARCH_MODE_ENABLED:
+        return 0
+    if now_utc is None:
+        now_utc = datetime.datetime.now(timezone.utc)
+    now_jst_date = now_utc.astimezone(moodle.JST).strftime("%Y-%m-%d")
+    sent_count = 0
+
+    for row in database.get_agreed_users(RESEARCH_CONSENT_VERSION):
+        uid = row["user_id"]
+        try:
+            decided_dt = datetime.datetime.strptime(row["decided_at"], database._TS).replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+
+        targets: list[tuple[str, str]] = []
+        if SURVEY_2WEEK_URL and (now_utc - decided_dt) >= datetime.timedelta(days=14):
+            if not database.has_survey_sent(uid, "2week"):
+                targets.append(("2week", SURVEY_2WEEK_URL))
+
+        if SURVEY_TERM_URL:
+            for d_str in SURVEY_TERM_DATES:
+                if now_jst_date >= d_str:
+                    s_key = f"term-{d_str}"
+                    if not database.has_survey_sent(uid, s_key):
+                        targets.append((s_key, SURVEY_TERM_URL))
+
+        for s_key, tmpl in targets:
+            fail_key = (uid, s_key)
+            if _survey_failures.get(fail_key, 0) >= 3:
+                continue
+            url = format_survey_url(tmpl, uid)
+            try:
+                user = bot.get_user(uid) or await bot.fetch_user(uid)
+                await user.send(f"【アンケートのお願い】\nよろしければアンケートにご協力ください。\n{url}")
+                database.mark_survey_sent(uid, s_key, sent_at=now_utc)
+                research.record_event(uid, "survey_sent", key=s_key)
+                _survey_failures.pop(fail_key, None)
+                sent_count += 1
+            except discord.Forbidden:
+                _survey_failures[fail_key] = _survey_failures.get(fail_key, 0) + 1
+            except Exception as e:
+                log.warning("アンケート送信失敗 (key=%s): %s", s_key, type(e).__name__)
+    return sent_count
+
+
+@tasks.loop(hours=24)
+async def daily_survey_check():
+    await run_survey_dispatch()
+
+
+# ---- /研究協力 ----
+research_group = dm_only(
+    app_commands.Group(name="研究協力", description="研究への協力状態の確認・同意・撤回（Bot DM専用）")
+)
+
+
+@research_group.command(name="状態", description="現在の研究協力の同意状態を表示します")
+async def cmd_research_status(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
+    if not RESEARCH_MODE_ENABLED:
+        await send(interaction, "⚪ 現在、研究モードは無効です。", ephemeral=True)
+        return
+    row = database.get_research_consent(interaction.user.id)
+    if not row:
+        await send(interaction, "⚪ 研究協力: 未回答です。`/研究協力 同意` から回答できます。", ephemeral=True)
+        return
+    status_map = {"agreed": "🟢 協力中", "declined": "⚪ 協力しない", "withdrawn": "⚪ 撤回済み"}
+    label = status_map.get(row["status"], row["status"])
+    await send(interaction, f"【研究協力の状態】\n・状態: {label}（版: {row['version']}）", ephemeral=True)
+
+
+@research_group.command(name="同意", description="研究協力の案内を表示して同意・辞退を選択します")
+async def cmd_research_agree(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
+    if not RESEARCH_MODE_ENABLED:
+        await send(interaction, "⚪ 現在、研究モードは無効です。", ephemeral=True)
+        return
+    await send(interaction, research_consent_message(), ephemeral=True, view=ResearchConsentView())
+
+
+@research_group.command(name="撤回", description="研究への協力を撤回し、記録を停止します")
+async def cmd_research_withdraw(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
+    if not RESEARCH_MODE_ENABLED:
+        await send(interaction, "⚪ 現在、研究モードは無効です。", ephemeral=True)
+        return
+    uid = interaction.user.id
+    research.record_event(uid, "consent_change", status="withdrawn")
+    database.set_research_consent(uid, "withdrawn", RESEARCH_CONSENT_VERSION)
+    await send(
+        interaction,
+        "【研究協力の撤回】\n今後の記録を停止しました。過去の研究データも削除しますか？",
+        ephemeral=True,
+        view=WithdrawConfirmView(uid),
+    )
+
+
+# ---- /管理 ----
+admin_group = dm_only(
+    app_commands.Group(name="管理", description="運営・管理者用コマンド（Bot DM専用）")
+)
+
+
+@admin_group.command(name="統計", description="研究・運用の集計統計を表示します（管理者のみ）")
+async def cmd_admin_stats(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
+    if interaction.user.id not in ADMIN_USER_IDS:
+        await send(interaction, "🔴 権限がありません。", ephemeral=True)
+        return
+    stats = research.compute_stats()
+    text = research.format_stats_text(stats)
+    for chunk in chunk_lines(text.splitlines()[0], text.splitlines()[1:]):
+        await send(interaction, chunk, ephemeral=True)
+
+
+for _group in (filter_group, exclude_group, notify_group, period_group, submitted_group, research_group, admin_group):
     tree.add_command(_group)
 
 
@@ -1730,6 +1982,7 @@ def main() -> None:
 
     token = require_token()
     require_allowed_hosts()
+    require_research_config()
 
     os.makedirs(DATA_DIR, exist_ok=True)
     instance_lock = SingleInstanceLock(LOCK_FILE)

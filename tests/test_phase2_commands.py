@@ -20,7 +20,7 @@ def isolated_bot_db(tmp_path, monkeypatch):
 
 def test_command_tree_names_and_contexts():
     cmds = {c.name: c for c in bot.tree.get_commands()}
-    expected = {"開始", "使い方", "登録", "登録解除", "予定", "フィルター", "除外", "通知時間", "期間", "提出済み"}
+    expected = {"開始", "使い方", "登録", "登録解除", "予定", "フィルター", "除外", "通知時間", "期間", "提出済み", "研究協力", "管理"}
     assert set(cmds.keys()) == expected
 
     # 旧コマンドが削除されていること
@@ -35,7 +35,7 @@ def test_command_tree_names_and_contexts():
         assert ctx.private_channel is True
 
     # Bot DM限定コマンド
-    for name in ("登録", "登録解除", "予定", "フィルター", "除外", "通知時間", "期間", "提出済み"):
+    for name in ("登録", "登録解除", "予定", "フィルター", "除外", "通知時間", "期間", "提出済み", "研究協力", "管理"):
         ctx = cmds[name].allowed_contexts
         assert ctx.guild is False
         assert ctx.dm_channel is True

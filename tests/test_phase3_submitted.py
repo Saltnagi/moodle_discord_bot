@@ -38,7 +38,7 @@ def test_requires_action(summary, expected):
 
 
 def test_schema_v2_and_cleanup(isolated_db):
-    assert database.get_meta("schema_version") == "2"
+    assert database.get_meta("schema_version") == "3"
 
     now = datetime.datetime(2026, 12, 24, 10, 0, tzinfo=moodle.JST)
     old_utc = (now - datetime.timedelta(days=40)).astimezone(timezone.utc).strftime(database._TS)

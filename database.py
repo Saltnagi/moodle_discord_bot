@@ -117,9 +117,42 @@ def _migration_v2(conn: sqlite3.Connection):
     """)
 
 
+def _migration_v3(conn: sqlite3.Connection):
+    """段階4: 研究用テーブル（research_consent / events / survey_sent）追加"""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS research_consent (
+            user_id    INTEGER PRIMARY KEY,
+            status     TEXT NOT NULL,
+            version    TEXT NOT NULL,
+            decided_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS events (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_utc     TEXT NOT NULL,
+            pid        TEXT NOT NULL,
+            platform   TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            detail     TEXT NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_pid_ts ON events(pid, ts_utc);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_type_ts ON events(event_type, ts_utc);")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS survey_sent (
+            user_id    INTEGER NOT NULL,
+            survey_key TEXT NOT NULL,
+            sent_at    TEXT NOT NULL,
+            PRIMARY KEY (user_id, survey_key)
+        )
+    """)
+
+
 MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migration_v1),
     (2, _migration_v2),
+    (3, _migration_v3),
 ]
 
 
@@ -303,6 +336,12 @@ def init_db() -> dict:
         )
 
     _apply_defaults_migration_v1()
+
+    try:
+        if os.path.exists(DB_FILE):
+            os.chmod(DB_FILE, 0o600)
+    except OSError:
+        pass
 
     with _connect() as conn:
         rows = conn.execute("SELECT user_id, ics_url FROM users").fetchall()
@@ -806,5 +845,86 @@ def consume_pending_actions(
             [(user_id, r[0]) for r in valid_rows],
         )
         return len(valid_rows)
+
+
+# --- 研究用テーブル操作 ---
+def get_research_consent(user_id: int) -> Optional[dict]:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT status, version, decided_at FROM research_consent WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return None
+    return {"user_id": user_id, "status": row[0], "version": row[1], "decided_at": row[2]}
+
+
+def set_research_consent(
+    user_id: int,
+    status: str,
+    version: str,
+    decided_at: Optional[datetime.datetime] = None,
+) -> None:
+    if decided_at is None:
+        decided_at = datetime.datetime.now(timezone.utc)
+    decided_str = decided_at.astimezone(timezone.utc).strftime(_TS)
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO research_consent (user_id, status, version, decided_at) VALUES (?, ?, ?, ?)",
+            (user_id, status, version, decided_str),
+        )
+
+
+def get_agreed_users(version: str) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT user_id, decided_at FROM research_consent WHERE status = 'agreed' AND version = ?",
+            (version,),
+        ).fetchall()
+    return [{"user_id": r[0], "decided_at": r[1]} for r in rows]
+
+
+def delete_research_data_by_pid(user_id: int, pid: str) -> None:
+    with _connect() as conn:
+        conn.execute("DELETE FROM events WHERE pid = ?", (pid,))
+        conn.execute("DELETE FROM survey_sent WHERE user_id = ?", (user_id,))
+
+
+def insert_research_event(
+    ts_utc: str,
+    pid: str,
+    platform: str,
+    event_type: str,
+    detail_json: str,
+) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO events (ts_utc, pid, platform, event_type, detail) VALUES (?, ?, ?, ?, ?)",
+            (ts_utc, pid, platform, event_type, detail_json),
+        )
+
+
+def has_survey_sent(user_id: int, survey_key: str) -> bool:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM survey_sent WHERE user_id = ? AND survey_key = ?",
+            (user_id, survey_key),
+        ).fetchone()
+    return row is not None
+
+
+def mark_survey_sent(
+    user_id: int,
+    survey_key: str,
+    sent_at: Optional[datetime.datetime] = None,
+) -> None:
+    if sent_at is None:
+        sent_at = datetime.datetime.now(timezone.utc)
+    sent_str = sent_at.astimezone(timezone.utc).strftime(_TS)
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO survey_sent (user_id, survey_key, sent_at) VALUES (?, ?, ?)",
+            (user_id, survey_key, sent_str),
+        )
 
 
