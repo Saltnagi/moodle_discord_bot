@@ -30,6 +30,7 @@ from config import (
     DIGEST_RETRY_MINUTES,
     DM_RETRY_HOURS,
     FETCH_CONCURRENCY,
+    GUIDE_IMAGE_BASE_URL,
     LOCK_FILE,
     MAX_NOTIFY_TIMES,
     MAX_URL_LENGTH,
@@ -71,13 +72,112 @@ START_GUIDE_PAGES = [
     {
         "title": "【BotとのDMの開き方】",
         "text": (
-            "__1__. この返信に表示されているBotのアイコンをタップします\n"
-            "__2__. 「メッセージ」を選んでBotとのDMを開きます\n"
-            "__3__. 開いたDMで `/登録` を実行します"
+            "__1__. 導入リンクからBotを自分のアカウントに追加します\n"
+            "__2__. 任意のDMまたはサーバーで `/開始` を実行します\n"
+            "__3__. この返信に表示されているBotのアイコンをタップし、「メッセージ」を選びます\n"
+            "__4__. 開いたBotとのDMで `/登録` を実行します"
         ),
-        "image_url": None,
+        "image_url": f"{GUIDE_IMAGE_BASE_URL}/start_step1.png" if GUIDE_IMAGE_BASE_URL else None,
     }
 ]
+
+# スマホで読みやすいよう、1ページを短く分割したガイド
+GUIDE_PAGES = [
+    {
+        "title": "【__1__/__4__】はじめかた（BotとのDMを開く）",
+        "text": (
+            "① 導入リンクからBotを自分のアカウントに追加します\n"
+            "② 任意のDMまたはサーバーで `/開始` を実行します\n"
+            "③ Botのアイコンをタップして「メッセージ」を選びます\n"
+            "④ BotとのDMで `/登録` を実行します"
+        ),
+        "image_url": None,
+    },
+    {
+        "title": "【__2__/__4__】MoodleカレンダーURLの取得と登録",
+        "text": (
+            "__1__. Moodle右上のアイコンから「カレンダー」を開きます\n"
+            "__2__. 「カレンダーをインポートまたはエクスポートする」→「カレンダーをエクスポートする」を選びます\n"
+            "__3__. 「すべてのイベント」「最近及び次の__60__日間」を選び、「カレンダーURLを取得する」をコピーします\n"
+            "__4__. BotとのDMで `/登録` を実行して貼り付けます"
+        ),
+        "image_url": None,
+    },
+    {
+        "title": "【__3__/__4__】初期設定と絞り込み",
+        "text": (
+            "登録時の初期値は次のとおりです。\n"
+            "・フィルター: なし（すべての予定が対象）\n"
+            "・除外ワード: 「開始」「フィードバック」\n"
+            "・通知期間: 今後 __7__ 日以内\n"
+            "・定刻通知: 毎日 __08:30__ / __18:00__（日本時間）\n"
+            "※ `/除外` `/フィルター` `/期間` `/通知時間` で変更できます。"
+        ),
+        "image_url": None,
+    },
+    {
+        "title": "【__4__/__4__】予定の確認と「提出済み」ボタン",
+        "text": (
+            "・`/予定` で今後の予定をいつでも確認できます\n"
+            "・通知の下にある「提出・回答が済んだ予定を選択」メニューから、終わった課題を選べます\n"
+            "・提出済みにした予定は以後の通知やリマインドから外れます\n"
+            "・`/提出済み 一覧` `/提出済み 追加` `/提出済み 取り消し` でも管理できます"
+        ),
+        "image_url": None,
+    },
+]
+
+
+def build_guide_embed(pages: list[dict], page_idx: int) -> discord.Embed:
+    page = pages[page_idx]
+    embed = discord.Embed(title=page["title"], description=page["text"])
+    if page.get("image_url"):
+        embed.set_image(url=page["image_url"])
+    if len(pages) > 1:
+        embed.set_footer(text=f"ページ {page_idx + 1} / {len(pages)}")
+    return embed
+
+
+class GuidePagerView(discord.ui.View):
+    """ガイドを1ページずつEmbedで表示し、前へ／次へボタンで移動する"""
+
+    def __init__(self, pages: list[dict], user_id: Optional[int] = None, page_idx: int = 0):
+        super().__init__(timeout=300)
+        self.pages = pages
+        self.user_id = user_id
+        self.page_idx = page_idx
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        self.clear_items()
+        if len(self.pages) <= 1:
+            return
+        prev_btn = discord.ui.Button(label="前へ", style=discord.ButtonStyle.secondary, disabled=self.page_idx <= 0)
+        prev_btn.callback = self._on_prev
+        next_btn = discord.ui.Button(
+            label="次へ",
+            style=discord.ButtonStyle.secondary,
+            disabled=self.page_idx >= len(self.pages) - 1,
+        )
+        next_btn.callback = self._on_next
+        self.add_item(prev_btn)
+        self.add_item(next_btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.user_id is not None and interaction.user.id != self.user_id:
+            await interaction.response.send_message("他の人のガイド操作はできません。", ephemeral=True)
+            return False
+        return True
+
+    async def _on_prev(self, interaction: discord.Interaction):
+        self.page_idx = max(0, self.page_idx - 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=build_guide_embed(self.pages, self.page_idx), view=self)
+
+    async def _on_next(self, interaction: discord.Interaction):
+        self.page_idx = min(len(self.pages) - 1, self.page_idx + 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=build_guide_embed(self.pages, self.page_idx), view=self)
 
 # URL未登録のユーザーには「URLの登録」だけを案内し、登録できたら他のコマンドを案内する
 URL_GUIDE_TEXT = (
@@ -1196,6 +1296,16 @@ async def on_message(message):
     if first:
         texts.extend(help_texts(user_id))
 
+    if first:
+        try:
+            await message.channel.send(
+                embed=build_guide_embed(GUIDE_PAGES, 0),
+                view=GuidePagerView(GUIDE_PAGES, user_id=user_id),
+            )
+            texts = [t for t in texts if t not in help_texts(user_id)]
+        except Exception as e:
+            log.warning("ユーザー %s への初回ガイド送信に失敗: %s", user_id, type(e).__name__)
+
     try:
         for text in texts:
             await message.channel.send(text)
@@ -1209,14 +1319,21 @@ async def on_message(message):
 @everywhere
 @tree.command(name="開始", description="BotとのDMの開き方を確認します")
 async def cmd_start(interaction: discord.Interaction):
-    text = start_response_text(interaction.user.id, is_bot_dm(interaction))
+    if not is_bot_dm(interaction):
+        embed = build_guide_embed(START_GUIDE_PAGES, 0)
+        view = GuidePagerView(START_GUIDE_PAGES, user_id=interaction.user.id)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        return
+    text = start_response_text(interaction.user.id, True)
     await send(interaction, text, ephemeral=True)
 
 
 @everywhere
 @tree.command(name="使い方", description="Botの使い方を表示します")
 async def cmd_help(interaction: discord.Interaction):
-    await send_all(interaction, help_texts(interaction.user.id))
+    embed = build_guide_embed(GUIDE_PAGES, 0)
+    view = GuidePagerView(GUIDE_PAGES, user_id=interaction.user.id)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=use_ephemeral(interaction))
 
 
 @dm_only

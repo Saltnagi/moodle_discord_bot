@@ -115,6 +115,7 @@ ADMIN_ALERT_COOLDOWN_HOURS = 24
 
 # Botのステータス欄に常時表示するメッセージ
 STATUS_MESSAGE = "/使い方 で使い方を表示"
+GUIDE_IMAGE_BASE_URL = os.environ.get("GUIDE_IMAGE_BASE_URL", "")
 
 # --- スラッシュコマンド ---
 # コマンドの名前・説明・引数を変更したら、この値を書き換える。
