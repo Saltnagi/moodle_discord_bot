@@ -88,7 +88,14 @@ STATUS_MESSAGE = "/使い方 で使い方を表示"
 # コマンドの名前・説明・引数を変更したら、この値を書き換える。
 # 起動時に、前回と値が違えばDiscordへコマンドを再登録（同期）する。
 # （毎回の起動で同期するとDiscordのレート制限に当たるため、変更時だけ行う）
-COMMANDS_VERSION = "2026-12-v2-1"
+COMMANDS_VERSION = "2026-12-v2-2"
+
+# 提出・取り組みが必要な予定の末尾パターン（requires_action で使用）
+ACTION_SUFFIX_PATTERNS = [
+    "の提出期限",
+    "の受験可能期間の終了",
+    "終了",
+]
 # .env に SYNC_COMMANDS=1 を書くと、値に関わらず、起動時に必ず同期する
 SYNC_COMMANDS = os.environ.get("SYNC_COMMANDS", "").strip().lower() in ("1", "true", "yes")
 

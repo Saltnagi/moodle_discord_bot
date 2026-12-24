@@ -128,7 +128,7 @@ def test_migrate_existing_users_once_and_preserve_history(isolated_db, caplog):
     assert len(backups) == 1
     applied_at = database.get_meta("defaults_applied_v1")
     assert applied_at is not None
-    assert database.get_meta("schema_version") == "1"
+    assert database.get_meta("schema_version") == "2"
 
     # ログに対象件数が出ており、URLやユーザーIDが含まれない
     log_text = caplog.text

@@ -1,5 +1,6 @@
 import datetime
 import logging
+import re
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ import requests
 from icalendar import Calendar
 
 from config import (
+    ACTION_SUFFIX_PATTERNS,
     FETCH_TOTAL_TIMEOUT_SEC,
     MAX_ICS_BYTES,
     MAX_REDIRECTS,
@@ -188,6 +190,18 @@ def format_events(
             chunks.append(final_text)
 
     return chunks
+
+
+_ACTION_RE = re.compile(
+    "(" + "|".join(re.escape(p) for p in ACTION_SUFFIX_PATTERNS) + r")\s*$"
+)
+
+
+def requires_action(summary: str) -> bool:
+    """予定名の末尾が提出・受験・終了系ならTrue（開始や個人予定はFalse）"""
+    if not summary:
+        return False
+    return bool(_ACTION_RE.search(summary.strip()))
 
 
 def normalize_text(text: str) -> str:

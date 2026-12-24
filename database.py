@@ -1,10 +1,13 @@
 import datetime
 import glob
+import hashlib
 import logging
 import os
+import secrets
 import shutil
 import sqlite3
 from contextlib import contextmanager
+from datetime import timezone
 from typing import Callable, Optional
 from zoneinfo import ZoneInfo
 
@@ -37,6 +40,8 @@ _USER_TABLES = (
     "dm_blocked",
     "digest_sent",
     "user_health",
+    "submitted",
+    "pending_actions",
 )
 
 
@@ -87,8 +92,34 @@ def _migration_v1(conn: sqlite3.Connection):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_reminded_user_due ON reminded(user_id, due);")
 
 
+def _migration_v2(conn: sqlite3.Connection):
+    """段階3: submitted / pending_actions テーブル追加"""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS submitted (
+            user_id   INTEGER NOT NULL,
+            uid_hash  TEXT    NOT NULL,
+            label     TEXT    NOT NULL,
+            due_utc   TEXT    NOT NULL,
+            marked_at TEXT    NOT NULL,
+            PRIMARY KEY (user_id, uid_hash)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pending_actions (
+            user_id    INTEGER NOT NULL,
+            ref_id     TEXT    NOT NULL,
+            uid_hash   TEXT    NOT NULL,
+            label      TEXT    NOT NULL,
+            due_utc    TEXT    NOT NULL,
+            expires_at TEXT    NOT NULL,
+            PRIMARY KEY (user_id, ref_id)
+        )
+    """)
+
+
 MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migration_v1),
+    (2, _migration_v2),
 ]
 
 
@@ -607,6 +638,8 @@ def cleanup_old_records(now: Optional[datetime.datetime] = None, retention_days:
         now = datetime.datetime.now(JST)
 
     cutoff = (now - datetime.timedelta(days=retention_days)).strftime("%Y-%m-%dT%H:%M")
+    cutoff_utc = (now.astimezone(timezone.utc) - datetime.timedelta(days=retention_days)).strftime(_TS)
+    now_utc = now.astimezone(timezone.utc).strftime(_TS)
     slot_cutoff = (now - datetime.timedelta(days=retention_days)).strftime("%Y-%m-%d 00:00")
     course_cutoff = (now - datetime.timedelta(days=365)).strftime(_TS)
 
@@ -615,6 +648,8 @@ def cleanup_old_records(now: Optional[datetime.datetime] = None, retention_days:
         conn.execute("DELETE FROM reminded WHERE due < ?", (cutoff,))
         conn.execute("DELETE FROM digest_sent WHERE slot < ?", (slot_cutoff,))
         conn.execute("DELETE FROM courses WHERE fetched_at < ?", (course_cutoff,))
+        conn.execute("DELETE FROM submitted WHERE due_utc < ?", (cutoff_utc,))
+        conn.execute("DELETE FROM pending_actions WHERE expires_at < ?", (now_utc,))
 
 
 def backup_db(keep: int = BACKUP_KEEP) -> Optional[str]:
@@ -654,5 +689,122 @@ def backup_db(keep: int = BACKUP_KEEP) -> Optional[str]:
                 log.warning("古いDBバックアップの削除に失敗 (%s): %s", old_file, e)
 
     return dest_path
+
+
+# --- 提出済み・保留アクション管理 ---
+def hash_uid(uid: str) -> str:
+    """UID文字列のSHA-256先頭16文字（16進）を返す。UID生値はDBに保存しない。"""
+    return hashlib.sha256((uid or "").encode("utf-8")).hexdigest()[:16]
+
+
+def get_submitted_hashes(user_id: int) -> set[str]:
+    """そのユーザーが提出済みにしている uid_hash の集合を返す"""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT uid_hash FROM submitted WHERE user_id = ?", (user_id,)
+        ).fetchall()
+    return {row[0] for row in rows}
+
+
+def get_submitted_list(user_id: int) -> list[dict]:
+    """そのユーザーの提出済み一覧を期限昇順で返す"""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT uid_hash, label, due_utc, marked_at FROM submitted WHERE user_id = ? ORDER BY due_utc ASC",
+            (user_id,),
+        ).fetchall()
+    return [
+        {"uid_hash": r[0], "label": r[1], "due_utc": r[2], "marked_at": r[3]}
+        for r in rows
+    ]
+
+
+def mark_submitted(
+    user_id: int,
+    uid_hash: str,
+    label: str,
+    due_utc: str,
+    now_utc: Optional[datetime.datetime] = None,
+) -> None:
+    if now_utc is None:
+        now_utc = datetime.datetime.now(timezone.utc)
+    marked_at = now_utc.astimezone(timezone.utc).strftime(_TS)
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO submitted (user_id, uid_hash, label, due_utc, marked_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, uid_hash, label[:100], due_utc, marked_at),
+        )
+
+
+def unmark_submitted(user_id: int, uid_hashes: list[str]) -> int:
+    """指定した uid_hash を submitted から削除し、削除件数を返す"""
+    if not uid_hashes:
+        return 0
+    with _connect() as conn:
+        cur = conn.executemany(
+            "DELETE FROM submitted WHERE user_id = ? AND uid_hash = ?",
+            [(user_id, h) for h in uid_hashes],
+        )
+        return cur.rowcount
+
+
+def create_pending_action(
+    user_id: int,
+    uid_hash: str,
+    label: str,
+    due_utc: str,
+) -> str:
+    """メニュー選択肢用の pending_actions 行を作成し、8文字の ref_id を返す"""
+    ref_id = secrets.token_hex(4)
+    due_dt = datetime.datetime.strptime(due_utc, _TS).replace(tzinfo=timezone.utc)
+    expires_at = (due_dt + datetime.timedelta(days=7)).strftime(_TS)
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO pending_actions
+                (user_id, ref_id, uid_hash, label, due_utc, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (user_id, ref_id, uid_hash, label[:100], due_utc, expires_at),
+        )
+    return ref_id
+
+
+def consume_pending_actions(
+    user_id: int,
+    ref_ids: list[str],
+    now_utc: Optional[datetime.datetime] = None,
+) -> int:
+    """user_id と ref_ids に一致し有効期限内の pending_actions を submitted に移して削除する。"""
+    if not ref_ids:
+        return 0
+    if now_utc is None:
+        now_utc = datetime.datetime.now(timezone.utc)
+    now_str = now_utc.astimezone(timezone.utc).strftime(_TS)
+    placeholders = ",".join("?" for _ in ref_ids)
+    with _connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT ref_id, uid_hash, label, due_utc, expires_at
+            FROM pending_actions
+            WHERE user_id = ? AND ref_id IN ({placeholders})
+            """,
+            [user_id, *ref_ids],
+        ).fetchall()
+
+        valid_rows = [r for r in rows if r[4] >= now_str]
+        if not valid_rows:
+            return 0
+
+        for _, uid_hash, label, due_utc, _ in valid_rows:
+            conn.execute(
+                "INSERT OR REPLACE INTO submitted (user_id, uid_hash, label, due_utc, marked_at) VALUES (?, ?, ?, ?, ?)",
+                (user_id, uid_hash, label, due_utc, now_str),
+            )
+        conn.executemany(
+            "DELETE FROM pending_actions WHERE user_id = ? AND ref_id = ?",
+            [(user_id, r[0]) for r in valid_rows],
+        )
+        return len(valid_rows)
 
 

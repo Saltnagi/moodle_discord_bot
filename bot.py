@@ -383,6 +383,9 @@ class MoodleBot(discord.Client):
         else:
             log.info("スラッシュコマンドは同期済みです（バージョン %s）", COMMANDS_VERSION)
 
+        # 永続ビューを登録（再起動後もセレクトメニューを受け取れるようにする）
+        self.add_view(SubmitSelectView())
+
         # 導入リンクをターミナルに表示する
         if self.application_id:
             links = install_links(self.application_id)
@@ -760,17 +763,142 @@ def clear_period_text(user_id: int) -> str:
 
 
 # --------------------------------------------------
+# 提出済み機能（除外・セレクトメニュー・永続ビュー・/提出済みコマンド）
+# --------------------------------------------------
+SUBMIT_SELECT_CUSTOM_ID = "submit_select_v1"
+
+
+def filter_unsubmitted(user_id: int, events: list[moodle.MoodleEvent]) -> list[moodle.MoodleEvent]:
+    """提出済みの予定を除外する"""
+    submitted = database.get_submitted_hashes(user_id)
+    if not submitted:
+        return events
+    return [
+        e
+        for e in events
+        if not (moodle.requires_action(e.summary) and database.hash_uid(e.uid) in submitted)
+    ]
+
+
+def _event_due_dt(ev: moodle.MoodleEvent, now: datetime.datetime) -> datetime.datetime:
+    return ev.due_at(now) or ev.start
+
+
+def _event_label(ev: moodle.MoodleEvent) -> str:
+    if ev.course:
+        return f"【{ev.course}】{ev.summary}"[:100]
+    return ev.summary[:100]
+
+
+def _format_due_jst(dt: datetime.datetime, all_day: bool = False) -> str:
+    jst = dt.astimezone(moodle.JST)
+    return jst.strftime("%m/%d 終日") if all_day else jst.strftime("%m/%d %H:%M")
+
+
+def _build_action_options(
+    user_id: int,
+    action_events: list[moodle.MoodleEvent],
+    now: datetime.datetime,
+) -> list[discord.SelectOption]:
+    options = []
+    for ev in action_events[:25]:
+        due_dt = _event_due_dt(ev, now)
+        due_utc = due_dt.astimezone(timezone.utc).strftime(database._TS)
+        uid_hash = database.hash_uid(ev.uid)
+        label_db = _event_label(ev)
+        ref_id = database.create_pending_action(user_id, uid_hash, label_db, due_utc)
+        due_str = _format_due_jst(due_dt, ev.all_day)
+        desc = f"{ev.course} / {due_str}" if ev.course else due_str
+        options.append(
+            discord.SelectOption(
+                label=(ev.summary or "予定")[:100],
+                description=desc[:100],
+                value=ref_id,
+            )
+        )
+    return options
+
+
+class SubmitSelectView(discord.ui.View):
+    """通知メッセージに付与する提出済み選択メニュー（永続ビュー）"""
+
+    def __init__(self, options: Optional[list[discord.SelectOption]] = None):
+        super().__init__(timeout=None)
+        opts = options or [discord.SelectOption(label="placeholder", value="__placeholder__")]
+        select = discord.ui.Select(
+            custom_id=SUBMIT_SELECT_CUSTOM_ID,
+            placeholder="提出・回答が済んだ予定を選択",
+            min_values=1,
+            max_values=len(opts),
+            options=opts,
+        )
+        select.callback = self._on_select
+        self.add_item(select)
+
+    async def _on_select(self, interaction: discord.Interaction):
+        values = list(interaction.data.get("values", [])) if interaction.data else []
+        count = database.consume_pending_actions(interaction.user.id, values)
+        if count > 0:
+            await interaction.response.send_message(
+                f"🟢 __{count}__ 件を提出済みにしました。取り消すには `/提出済み 取り消し`",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                "⚪ 期限が切れたメニューです。`/予定` または `/提出済み 追加` から選び直してください。",
+                ephemeral=True,
+            )
+
+
+def prepare_notification_payload(
+    user_id: int,
+    events: list[moodle.MoodleEvent],
+    now: datetime.datetime,
+    header: str,
+) -> tuple[list[str], Optional[discord.ui.View]]:
+    """通知メッセージのチャンク群と、必要な場合は提出済みセレクトメニューを返す"""
+    chunks = moodle.format_events(events, now, header=header)
+    action_events = sorted(
+        (ev for ev in events if moodle.requires_action(ev.summary)),
+        key=lambda ev: _event_due_dt(ev, now),
+    )
+    if not action_events:
+        return chunks, None
+
+    options = _build_action_options(user_id, action_events, now)
+    view = SubmitSelectView(options=options)
+    overflow = len(action_events) - 25
+    if overflow > 0 and chunks:
+        note = f"\nほかに __{overflow}__ 件あります。`/提出済み 追加` で選べます"
+        if len(chunks[-1]) + len(note) <= 2000:
+            chunks[-1] += note
+        else:
+            chunks.append(note.lstrip())
+    return chunks, view
+
+
+# --------------------------------------------------
 # DM通知の送信
 # --------------------------------------------------
-async def deliver_chunks(user_id: int, chunks: list[str], now: datetime.datetime) -> bool:
+async def deliver_chunks(
+    user_id: int,
+    chunks: list[str],
+    now: datetime.datetime,
+    *,
+    last_view: Optional[discord.ui.View] = None,
+) -> bool:
     """ユーザーにDMで通知する（複数チャンク対応）。成功したらTrue。
 
     DMを拒否されている場合は DM_RETRY_HOURS 時間後まで再送を見送る。
     """
     try:
         user = bot.get_user(user_id) or await bot.fetch_user(user_id)
-        for chunk in chunks:
-            await user.send(chunk)
+        for idx, chunk in enumerate(chunks):
+            is_last = idx == len(chunks) - 1
+            if is_last and last_view is not None:
+                await user.send(chunk, view=last_view)
+            else:
+                await user.send(chunk)
     except discord.Forbidden:
         retry_after = now + datetime.timedelta(hours=DM_RETRY_HOURS)
         database.block_dm(user_id, retry_after)
@@ -806,7 +934,7 @@ async def check_user(user_id: int, target_url: str, now: datetime.datetime):
     if result is None:
         return
 
-    # 2. 提出期限が近い予定（未リマインドのもの）があれば、この回はそれだけ通知する
+    # 2. 提出期限が近い予定（未リマインド・未提出のもの）があれば、この回はそれだけ通知する
     reminded = database.get_reminded_keys(user_id)
     due_soon = [
         ev
@@ -814,32 +942,36 @@ async def check_user(user_id: int, target_url: str, now: datetime.datetime):
         if ev.is_due_soon(now, REMINDER_BEFORE_MINUTES)
         and ev.reminder_key(now) not in reminded
     ]
+    due_soon = filter_unsubmitted(user_id, due_soon)
     if due_soon:
-        chunks = moodle.format_events(
+        chunks, view = prepare_notification_payload(
+            user_id,
             due_soon,
             now,
             header=f"【提出期限が近い予定（{REMINDER_BEFORE_MINUTES}分以内）】",
         )
-        ok = await deliver_chunks(user_id, chunks, now)
+        ok = await deliver_chunks(user_id, chunks, now, last_view=view)
         if ok:
             database.mark_reminded(user_id, [ev.reminder_key(now) for ev in due_soon])
             # 新着として重複通知しないよう、通知済みにもしておく
             database.mark_notified(user_id, [ev.key for ev in due_soon])
         return  # 新着の通知は次回のチェックに回す
 
-    # 3. 通常の新着通知（通知済みを除外）
+    # 3. 通常の新着通知（通知済み・提出済みを除外）
     notified = database.get_notified_keys(user_id)
     new_events = [ev for ev in result.events if ev.key not in notified]
+    new_events = filter_unsubmitted(user_id, new_events)
     if not new_events:
         return
 
     # 成功したときだけ通知済みとして記録する
-    chunks = moodle.format_events(
+    chunks, view = prepare_notification_payload(
+        user_id,
         new_events,
         now,
         header="【定期通知：Moodle 新しい予定】",
     )
-    if await deliver_chunks(user_id, chunks, now):
+    if await deliver_chunks(user_id, chunks, now, last_view=view):
         database.mark_notified(user_id, [ev.key for ev in new_events])
 
 
@@ -918,20 +1050,21 @@ async def digest_user(user_id: int, target_url: str, now: datetime.datetime):
         _digest_retry_at[user_id] = now + datetime.timedelta(minutes=DIGEST_RETRY_MINUTES)
         return
 
-    # 定刻通知に載せるのは「今後 days 日以内」の予定。ユーザーの期間設定が短ければそちらを優先
+    # 定刻通知に載せるのは「今後 days 日以内」の予定（提出済みを除外）
     days = min(prefs.max_days, DIGEST_MAX_DAYS) if prefs.max_days else DIGEST_MAX_DAYS
     horizon = now + datetime.timedelta(days=days)
-    events = [ev for ev in result.events if ev.start <= horizon]
+    events = filter_unsubmitted(user_id, [ev for ev in result.events if ev.start <= horizon])
 
     # 予定が1件もない回は送らない（空の通知で煩わせない）。その回は送信済みとして扱う
     if events:
         latest_hhmm = max(hhmm for _, hhmm in due)
-        chunks = moodle.format_events(
+        chunks, view = prepare_notification_payload(
+            user_id,
             events,
             now,
             header=f"【定刻通知 {latest_hhmm}：今後{days}日間の予定】",
         )
-        ok = await deliver_chunks(user_id, chunks, now)
+        ok = await deliver_chunks(user_id, chunks, now, last_view=view)
         if not ok:
             if database.is_dm_blocked(user_id, now):
                 pass  # DM拒否 → 再送は120時間後。この回は諦める
@@ -1087,13 +1220,18 @@ async def cmd_schedule(interaction: discord.Interaction):
         await send(interaction, f"🔴 {e}", ephemeral=True)
         return
 
-    if not result.events:
-        await send(interaction, explain_empty(result, prefs), ephemeral=True)
-        return
     now = datetime.datetime.now(moodle.JST)
-    chunks = moodle.format_events(result.events, now, header="【Moodle 予定一覧】")
-    for chunk in chunks:
-        await send(interaction, chunk, ephemeral=True)
+    events = filter_unsubmitted(user_id, result.events)
+    if not events:
+        if result.events:
+            await send(interaction, "⚪ 対象期間内の未提出の予定はありません。", ephemeral=True)
+        else:
+            await send(interaction, explain_empty(result, prefs), ephemeral=True)
+        return
+    chunks, view = prepare_notification_payload(user_id, events, now, header="【Moodle 予定一覧】")
+    for idx, chunk in enumerate(chunks):
+        is_last = idx == len(chunks) - 1
+        await send(interaction, chunk, ephemeral=True, view=view if is_last else None)
 
 
 # ---- /登録・/登録解除 ----
@@ -1340,7 +1478,232 @@ async def cmd_period_clear(interaction: discord.Interaction):
     await send(interaction, clear_period_text(interaction.user.id))
 
 
-for _group in (filter_group, exclude_group, notify_group, period_group):
+class PagedSubmitAddView(discord.ui.View):
+    """/提出済み 追加 用（25件ずつページ送り）"""
+
+    def __init__(self, user_id: int, action_events: list[moodle.MoodleEvent], now: datetime.datetime, page: int = 0):
+        super().__init__(timeout=180)
+        self.user_id = user_id
+        self.action_events = action_events
+        self.now = now
+        self.page = page
+        self.total_pages = max(1, (len(action_events) + 24) // 25)
+        self._build_items()
+
+    def _build_items(self):
+        self.clear_items()
+        start = self.page * 25
+        slice_events = self.action_events[start : start + 25]
+        options = _build_action_options(self.user_id, slice_events, self.now)
+        select = discord.ui.Select(
+            placeholder=f"提出済みにする予定を選択（{self.page + 1}/{self.total_pages}ページ）",
+            min_values=1,
+            max_values=len(options),
+            options=options,
+        )
+        select.callback = self._on_select
+        self.add_item(select)
+
+        if self.total_pages > 1:
+            prev_btn = discord.ui.Button(label="前へ", style=discord.ButtonStyle.secondary, disabled=self.page <= 0)
+            prev_btn.callback = self._on_prev
+            next_btn = discord.ui.Button(
+                label="次へ",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.page >= self.total_pages - 1,
+            )
+            next_btn.callback = self._on_next
+            self.add_item(prev_btn)
+            self.add_item(next_btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("他の人の操作メニューは使えません。", ephemeral=True)
+            return False
+        return True
+
+    async def _on_select(self, interaction: discord.Interaction):
+        values = list(interaction.data.get("values", [])) if interaction.data else []
+        count = database.consume_pending_actions(self.user_id, values)
+        if count > 0:
+            await interaction.response.edit_message(
+                content=f"🟢 __{count}__ 件を提出済みにしました。取り消すには `/提出済み 取り消し`",
+                view=None,
+            )
+        else:
+            await interaction.response.edit_message(
+                content="⚪ 期限が切れたメニューです。もう一度 `/提出済み 追加` を実行してください。",
+                view=None,
+            )
+
+    async def _on_prev(self, interaction: discord.Interaction):
+        self.page = max(0, self.page - 1)
+        self._build_items()
+        await interaction.response.edit_message(view=self)
+
+    async def _on_next(self, interaction: discord.Interaction):
+        self.page = min(self.total_pages - 1, self.page + 1)
+        self._build_items()
+        await interaction.response.edit_message(view=self)
+
+
+class SubmitRemoveView(discord.ui.View):
+    """/提出済み 取り消し 用（25件ずつページ送り）"""
+
+    def __init__(self, user_id: int, items: list[dict], page: int = 0):
+        super().__init__(timeout=180)
+        self.user_id = user_id
+        self.items = items
+        self.page = page
+        self.total_pages = max(1, (len(items) + 24) // 25)
+        self._build_items()
+
+    def _build_items(self):
+        self.clear_items()
+        start = self.page * 25
+        slice_items = self.items[start : start + 25]
+        options = []
+        for item in slice_items:
+            due_dt = datetime.datetime.strptime(item["due_utc"], database._TS).replace(tzinfo=timezone.utc)
+            due_str = _format_due_jst(due_dt)
+            options.append(
+                discord.SelectOption(
+                    label=item["label"][:100],
+                    description=f"期限: {due_str}"[:100],
+                    value=item["uid_hash"],
+                )
+            )
+        select = discord.ui.Select(
+            placeholder=f"取り消す予定を選択（{self.page + 1}/{self.total_pages}ページ）",
+            min_values=1,
+            max_values=len(options),
+            options=options,
+        )
+        select.callback = self._on_select
+        self.add_item(select)
+
+        if self.total_pages > 1:
+            prev_btn = discord.ui.Button(label="前へ", style=discord.ButtonStyle.secondary, disabled=self.page <= 0)
+            prev_btn.callback = self._on_prev
+            next_btn = discord.ui.Button(
+                label="次へ",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.page >= self.total_pages - 1,
+            )
+            next_btn.callback = self._on_next
+            self.add_item(prev_btn)
+            self.add_item(next_btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("他の人の操作メニューは使えません。", ephemeral=True)
+            return False
+        return True
+
+    async def _on_select(self, interaction: discord.Interaction):
+        values = list(interaction.data.get("values", [])) if interaction.data else []
+        removed = database.unmark_submitted(self.user_id, values)
+        await interaction.response.edit_message(
+            content=f"⚪ __{removed}__ 件の提出済みを取り消しました。",
+            view=None,
+        )
+
+    async def _on_prev(self, interaction: discord.Interaction):
+        self.page = max(0, self.page - 1)
+        self._build_items()
+        await interaction.response.edit_message(view=self)
+
+    async def _on_next(self, interaction: discord.Interaction):
+        self.page = min(self.total_pages - 1, self.page + 1)
+        self._build_items()
+        await interaction.response.edit_message(view=self)
+
+
+# ---- /提出済み ----
+submitted_group = dm_only(
+    app_commands.Group(name="提出済み", description="提出・回答済みの予定を管理します（Bot DM専用）")
+)
+
+
+@submitted_group.command(name="一覧", description="提出済みにした予定の一覧を表示します")
+async def cmd_submitted_list(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
+    user_id = interaction.user.id
+    if user_id not in user_urls:
+        await send(interaction, NEED_REGISTER_TEXT, ephemeral=True)
+        return
+    items = database.get_submitted_list(user_id)
+    if not items:
+        await send(interaction, "⚪ 提出済みの予定はありません。", ephemeral=True)
+        return
+    lines = ["【提出済みの予定一覧】"]
+    for item in items:
+        due_dt = datetime.datetime.strptime(item["due_utc"], database._TS).replace(tzinfo=timezone.utc)
+        lines.append(f"・{item['label']}（期限: {_format_due_jst(due_dt)}）")
+    for chunk in chunk_lines(lines[0], lines[1:]):
+        await send(interaction, chunk, ephemeral=True)
+
+
+@submitted_group.command(name="追加", description="提出・回答が済んだ予定を一覧から選びます")
+async def cmd_submitted_add(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
+    user_id = interaction.user.id
+    url = user_urls.get(user_id)
+    if not url:
+        await send(interaction, NEED_REGISTER_TEXT, ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    prefs = load_prefs(user_id)
+    try:
+        result = await fetch_for_user(url, prefs)
+    except moodle.MoodleError as e:
+        await send(interaction, f"🔴 {e}", ephemeral=True)
+        return
+
+    now = datetime.datetime.now(moodle.JST)
+    unsubmitted = filter_unsubmitted(user_id, result.events)
+    action_events = sorted(
+        (ev for ev in unsubmitted if moodle.requires_action(ev.summary)),
+        key=lambda ev: _event_due_dt(ev, now),
+    )
+    if not action_events:
+        await send(interaction, "⚪ 提出・取り組みが必要な未提出の予定はありません。", ephemeral=True)
+        return
+
+    view = PagedSubmitAddView(user_id, action_events, now)
+    await send(
+        interaction,
+        f"【提出済みにする予定の選択】（全 __{len(action_events)}__ 件）",
+        ephemeral=True,
+        view=view,
+    )
+
+
+@submitted_group.command(name="取り消し", description="提出済みにした予定を取り消します")
+async def cmd_submitted_remove(interaction: discord.Interaction):
+    if not await ensure_bot_dm(interaction):
+        return
+    user_id = interaction.user.id
+    if user_id not in user_urls:
+        await send(interaction, NEED_REGISTER_TEXT, ephemeral=True)
+        return
+    items = database.get_submitted_list(user_id)
+    if not items:
+        await send(interaction, "⚪ 取り消せる提出済みの予定はありません。", ephemeral=True)
+        return
+    view = SubmitRemoveView(user_id, items)
+    await send(
+        interaction,
+        f"【提出済みの取り消し】（全 __{len(items)}__ 件）",
+        ephemeral=True,
+        view=view,
+    )
+
+
+for _group in (filter_group, exclude_group, notify_group, period_group, submitted_group):
     tree.add_command(_group)
 
 
