@@ -1,10 +1,13 @@
 import datetime
 import glob
+import hashlib
 import logging
 import os
+import secrets
 import shutil
 import sqlite3
 from contextlib import contextmanager
+from datetime import timezone
 from typing import Callable, Optional
 from zoneinfo import ZoneInfo
 
@@ -12,8 +15,11 @@ from config import (
     BACKUP_KEEP,
     DATA_DIR,
     DB_FILE,
+    DEFAULT_DIGEST_ENABLED,
+    DEFAULT_EXCLUDE_WORDS,
     DEFAULT_FILTER_WORDS,
     DEFAULT_NOTIFY_TIMES,
+    DEFAULT_PERIOD_DAYS,
     RETENTION_DAYS,
 )
 
@@ -34,6 +40,8 @@ _USER_TABLES = (
     "dm_blocked",
     "digest_sent",
     "user_health",
+    "submitted",
+    "pending_actions",
 )
 
 
@@ -50,11 +58,14 @@ def get_connection() -> sqlite3.Connection:
 
 @contextmanager
 def _connect():
-    """接続を開き、正常終了ならcommit、最後に必ずcloseする"""
+    """接続を開き、正常終了ならcommit、例外時はrollbackし、最後に必ずcloseする"""
     conn = get_connection()
     try:
         yield conn
         conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -81,8 +92,67 @@ def _migration_v1(conn: sqlite3.Connection):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_reminded_user_due ON reminded(user_id, due);")
 
 
+def _migration_v2(conn: sqlite3.Connection):
+    """段階3: submitted / pending_actions テーブル追加"""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS submitted (
+            user_id   INTEGER NOT NULL,
+            uid_hash  TEXT    NOT NULL,
+            label     TEXT    NOT NULL,
+            due_utc   TEXT    NOT NULL,
+            marked_at TEXT    NOT NULL,
+            PRIMARY KEY (user_id, uid_hash)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pending_actions (
+            user_id    INTEGER NOT NULL,
+            ref_id     TEXT    NOT NULL,
+            uid_hash   TEXT    NOT NULL,
+            label      TEXT    NOT NULL,
+            due_utc    TEXT    NOT NULL,
+            expires_at TEXT    NOT NULL,
+            PRIMARY KEY (user_id, ref_id)
+        )
+    """)
+
+
+def _migration_v3(conn: sqlite3.Connection):
+    """段階4: 研究用テーブル（research_consent / events / survey_sent）追加"""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS research_consent (
+            user_id    INTEGER PRIMARY KEY,
+            status     TEXT NOT NULL,
+            version    TEXT NOT NULL,
+            decided_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS events (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_utc     TEXT NOT NULL,
+            pid        TEXT NOT NULL,
+            platform   TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            detail     TEXT NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_pid_ts ON events(pid, ts_utc);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_type_ts ON events(event_type, ts_utc);")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS survey_sent (
+            user_id    INTEGER NOT NULL,
+            survey_key TEXT NOT NULL,
+            sent_at    TEXT NOT NULL,
+            PRIMARY KEY (user_id, survey_key)
+        )
+    """)
+
+
 MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migration_v1),
+    (2, _migration_v2),
+    (3, _migration_v3),
 ]
 
 
@@ -100,6 +170,56 @@ def run_migrations(conn: sqlite3.Connection):
                 (str(version),),
             )
             current_version = version
+
+
+def _default_notify_value() -> str:
+    return ",".join(DEFAULT_NOTIFY_TIMES) if DEFAULT_DIGEST_ENABLED else ""
+
+
+def _apply_default_settings(conn: sqlite3.Connection, user_id: int) -> None:
+    """指定ユーザーのフィルター・除外・期間・通知時刻を初期値に置き換える"""
+    conn.execute("DELETE FROM user_filters WHERE user_id = ?", (user_id,))
+    if DEFAULT_FILTER_WORDS:
+        conn.executemany(
+            "INSERT OR IGNORE INTO user_filters (user_id, word) VALUES (?, ?)",
+            [(user_id, w) for w in DEFAULT_FILTER_WORDS],
+        )
+
+    conn.execute("DELETE FROM user_excludes WHERE user_id = ?", (user_id,))
+    if DEFAULT_EXCLUDE_WORDS:
+        conn.executemany(
+            "INSERT OR IGNORE INTO user_excludes (user_id, word) VALUES (?, ?)",
+            [(user_id, w) for w in DEFAULT_EXCLUDE_WORDS],
+        )
+
+    conn.execute(
+        "INSERT OR REPLACE INTO user_settings (user_id, notify_times, period_days) VALUES (?, ?, ?)",
+        (user_id, _default_notify_value(), DEFAULT_PERIOD_DAYS),
+    )
+
+
+def _apply_defaults_migration_v1() -> None:
+    """既存ユーザーへ初期値を1回だけ一括適用する。"""
+    with _connect() as conn:
+        if conn.execute("SELECT 1 FROM meta WHERE key = 'defaults_applied_v1'").fetchone():
+            return
+        user_ids = [row[0] for row in conn.execute("SELECT user_id FROM users").fetchall()]
+
+    if user_ids and backup_db() is None:
+        raise RuntimeError("DBバックアップに失敗したため、初期値マイグレーションを中止しました。")
+
+    now_iso = datetime.datetime.now(JST).isoformat()
+    with _connect() as conn:
+        if conn.execute("SELECT 1 FROM meta WHERE key = 'defaults_applied_v1'").fetchone():
+            return
+        for uid in user_ids:
+            _apply_default_settings(conn, uid)
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('defaults_applied_v1', ?)",
+            (now_iso,),
+        )
+
+    log.info("既存ユーザー %d 件に初期設定を一括適用しました（defaults_applied_v1）", len(user_ids))
 
 
 def init_db() -> dict:
@@ -215,6 +335,15 @@ def init_db() -> dict:
             "INSERT OR IGNORE INTO guide_shown (user_id) SELECT user_id FROM users"
         )
 
+    _apply_defaults_migration_v1()
+
+    try:
+        if os.path.exists(DB_FILE):
+            os.chmod(DB_FILE, 0o600)
+    except OSError:
+        pass
+
+    with _connect() as conn:
         rows = conn.execute("SELECT user_id, ics_url FROM users").fetchall()
 
     return {user_id: ics_url for user_id, ics_url in rows}
@@ -222,7 +351,7 @@ def init_db() -> dict:
 
 # --- ユーザーURL操作 ---
 def save_user_url(user_id: int, ics_url: str) -> bool:
-    """URLの保存・更新。新規ユーザーならデフォルトのフィルターも登録し、Trueを返す"""
+    """URLの保存・更新。新規登録（設定行なし）の場合は初期設定をDBに保存し、Trueを返す"""
     with _connect() as conn:
         is_new = (
             conn.execute(
@@ -230,15 +359,18 @@ def save_user_url(user_id: int, ics_url: str) -> bool:
             ).fetchone()
             is None
         )
+        has_settings = (
+            conn.execute(
+                "SELECT 1 FROM user_settings WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            is not None
+        )
         conn.execute(
             "INSERT OR REPLACE INTO users (user_id, ics_url) VALUES (?, ?)",
             (user_id, ics_url),
         )
-        if is_new:
-            conn.executemany(
-                "INSERT OR IGNORE INTO user_filters (user_id, word) VALUES (?, ?)",
-                [(user_id, w) for w in DEFAULT_FILTER_WORDS],
-            )
+        if not has_settings:
+            _apply_default_settings(conn, user_id)
     return is_new
 
 
@@ -309,19 +441,19 @@ def _ensure_settings_row(conn, user_id: int):
 
 
 def get_notify_times(user_id: int) -> list:
-    """定刻通知の時刻（'HH:MM' のリスト）。未設定なら既定値、オフなら空リスト"""
+    """定刻通知の時刻（'HH:MM' のリスト）。未設定・オフなら空リスト"""
     with _connect() as conn:
         row = conn.execute(
             "SELECT notify_times FROM user_settings WHERE user_id = ?", (user_id,)
         ).fetchone()
     if row is None or row[0] is None:
-        return list(DEFAULT_NOTIFY_TIMES)
+        return []
     return [t for t in row[0].split(",") if t]
 
 
 def set_notify_times(user_id: int, times: Optional[list]):
     """定刻通知の時刻を保存する。None=既定値に戻す、[]=オフ"""
-    value = None if times is None else ",".join(times)
+    value = _default_notify_value() if times is None else ",".join(times)
     with _connect() as conn:
         _ensure_settings_row(conn, user_id)
         conn.execute(
@@ -545,6 +677,8 @@ def cleanup_old_records(now: Optional[datetime.datetime] = None, retention_days:
         now = datetime.datetime.now(JST)
 
     cutoff = (now - datetime.timedelta(days=retention_days)).strftime("%Y-%m-%dT%H:%M")
+    cutoff_utc = (now.astimezone(timezone.utc) - datetime.timedelta(days=retention_days)).strftime(_TS)
+    now_utc = now.astimezone(timezone.utc).strftime(_TS)
     slot_cutoff = (now - datetime.timedelta(days=retention_days)).strftime("%Y-%m-%d 00:00")
     course_cutoff = (now - datetime.timedelta(days=365)).strftime(_TS)
 
@@ -553,6 +687,8 @@ def cleanup_old_records(now: Optional[datetime.datetime] = None, retention_days:
         conn.execute("DELETE FROM reminded WHERE due < ?", (cutoff,))
         conn.execute("DELETE FROM digest_sent WHERE slot < ?", (slot_cutoff,))
         conn.execute("DELETE FROM courses WHERE fetched_at < ?", (course_cutoff,))
+        conn.execute("DELETE FROM submitted WHERE due_utc < ?", (cutoff_utc,))
+        conn.execute("DELETE FROM pending_actions WHERE expires_at < ?", (now_utc,))
 
 
 def backup_db(keep: int = BACKUP_KEEP) -> Optional[str]:
@@ -592,5 +728,203 @@ def backup_db(keep: int = BACKUP_KEEP) -> Optional[str]:
                 log.warning("古いDBバックアップの削除に失敗 (%s): %s", old_file, e)
 
     return dest_path
+
+
+# --- 提出済み・保留アクション管理 ---
+def hash_uid(uid: str) -> str:
+    """UID文字列のSHA-256先頭16文字（16進）を返す。UID生値はDBに保存しない。"""
+    return hashlib.sha256((uid or "").encode("utf-8")).hexdigest()[:16]
+
+
+def get_submitted_hashes(user_id: int) -> set[str]:
+    """そのユーザーが提出済みにしている uid_hash の集合を返す"""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT uid_hash FROM submitted WHERE user_id = ?", (user_id,)
+        ).fetchall()
+    return {row[0] for row in rows}
+
+
+def get_submitted_list(user_id: int) -> list[dict]:
+    """そのユーザーの提出済み一覧を期限昇順で返す"""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT uid_hash, label, due_utc, marked_at FROM submitted WHERE user_id = ? ORDER BY due_utc ASC",
+            (user_id,),
+        ).fetchall()
+    return [
+        {"uid_hash": r[0], "label": r[1], "due_utc": r[2], "marked_at": r[3]}
+        for r in rows
+    ]
+
+
+def mark_submitted(
+    user_id: int,
+    uid_hash: str,
+    label: str,
+    due_utc: str,
+    now_utc: Optional[datetime.datetime] = None,
+) -> None:
+    if now_utc is None:
+        now_utc = datetime.datetime.now(timezone.utc)
+    marked_at = now_utc.astimezone(timezone.utc).strftime(_TS)
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO submitted (user_id, uid_hash, label, due_utc, marked_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, uid_hash, label[:100], due_utc, marked_at),
+        )
+
+
+def unmark_submitted(user_id: int, uid_hashes: list[str]) -> int:
+    """指定した uid_hash を submitted から削除し、削除件数を返す"""
+    if not uid_hashes:
+        return 0
+    with _connect() as conn:
+        cur = conn.executemany(
+            "DELETE FROM submitted WHERE user_id = ? AND uid_hash = ?",
+            [(user_id, h) for h in uid_hashes],
+        )
+        return cur.rowcount
+
+
+def create_pending_action(
+    user_id: int,
+    uid_hash: str,
+    label: str,
+    due_utc: str,
+) -> str:
+    """メニュー選択肢用の pending_actions 行を作成し、8文字の ref_id を返す"""
+    ref_id = secrets.token_hex(4)
+    due_dt = datetime.datetime.strptime(due_utc, _TS).replace(tzinfo=timezone.utc)
+    expires_at = (due_dt + datetime.timedelta(days=7)).strftime(_TS)
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO pending_actions
+                (user_id, ref_id, uid_hash, label, due_utc, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (user_id, ref_id, uid_hash, label[:100], due_utc, expires_at),
+        )
+    return ref_id
+
+
+def consume_pending_actions(
+    user_id: int,
+    ref_ids: list[str],
+    now_utc: Optional[datetime.datetime] = None,
+) -> int:
+    """user_id と ref_ids に一致し有効期限内の pending_actions を submitted に移して削除する。"""
+    if not ref_ids:
+        return 0
+    if now_utc is None:
+        now_utc = datetime.datetime.now(timezone.utc)
+    now_str = now_utc.astimezone(timezone.utc).strftime(_TS)
+    placeholders = ",".join("?" for _ in ref_ids)
+    with _connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT ref_id, uid_hash, label, due_utc, expires_at
+            FROM pending_actions
+            WHERE user_id = ? AND ref_id IN ({placeholders})
+            """,
+            [user_id, *ref_ids],
+        ).fetchall()
+
+        valid_rows = [r for r in rows if r[4] >= now_str]
+        if not valid_rows:
+            return 0
+
+        for _, uid_hash, label, due_utc, _ in valid_rows:
+            conn.execute(
+                "INSERT OR REPLACE INTO submitted (user_id, uid_hash, label, due_utc, marked_at) VALUES (?, ?, ?, ?, ?)",
+                (user_id, uid_hash, label, due_utc, now_str),
+            )
+        conn.executemany(
+            "DELETE FROM pending_actions WHERE user_id = ? AND ref_id = ?",
+            [(user_id, r[0]) for r in valid_rows],
+        )
+        return len(valid_rows)
+
+
+# --- 研究用テーブル操作 ---
+def get_research_consent(user_id: int) -> Optional[dict]:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT status, version, decided_at FROM research_consent WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return None
+    return {"user_id": user_id, "status": row[0], "version": row[1], "decided_at": row[2]}
+
+
+def set_research_consent(
+    user_id: int,
+    status: str,
+    version: str,
+    decided_at: Optional[datetime.datetime] = None,
+) -> None:
+    if decided_at is None:
+        decided_at = datetime.datetime.now(timezone.utc)
+    decided_str = decided_at.astimezone(timezone.utc).strftime(_TS)
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO research_consent (user_id, status, version, decided_at) VALUES (?, ?, ?, ?)",
+            (user_id, status, version, decided_str),
+        )
+
+
+def get_agreed_users(version: str) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT user_id, decided_at FROM research_consent WHERE status = 'agreed' AND version = ?",
+            (version,),
+        ).fetchall()
+    return [{"user_id": r[0], "decided_at": r[1]} for r in rows]
+
+
+def delete_research_data_by_pid(user_id: int, pid: str) -> None:
+    with _connect() as conn:
+        conn.execute("DELETE FROM events WHERE pid = ?", (pid,))
+        conn.execute("DELETE FROM survey_sent WHERE user_id = ?", (user_id,))
+
+
+def insert_research_event(
+    ts_utc: str,
+    pid: str,
+    platform: str,
+    event_type: str,
+    detail_json: str,
+) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO events (ts_utc, pid, platform, event_type, detail) VALUES (?, ?, ?, ?, ?)",
+            (ts_utc, pid, platform, event_type, detail_json),
+        )
+
+
+def has_survey_sent(user_id: int, survey_key: str) -> bool:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM survey_sent WHERE user_id = ? AND survey_key = ?",
+            (user_id, survey_key),
+        ).fetchone()
+    return row is not None
+
+
+def mark_survey_sent(
+    user_id: int,
+    survey_key: str,
+    sent_at: Optional[datetime.datetime] = None,
+) -> None:
+    if sent_at is None:
+        sent_at = datetime.datetime.now(timezone.utc)
+    sent_str = sent_at.astimezone(timezone.utc).strftime(_TS)
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO survey_sent (user_id, survey_key, sent_at) VALUES (?, ?, ?)",
+            (user_id, survey_key, sent_str),
+        )
 
 

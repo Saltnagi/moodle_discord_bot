@@ -1,5 +1,6 @@
 import datetime
 import logging
+import re
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ import requests
 from icalendar import Calendar
 
 from config import (
+    ACTION_SUFFIX_PATTERNS,
     FETCH_TOTAL_TIMEOUT_SEC,
     MAX_ICS_BYTES,
     MAX_REDIRECTS,
@@ -188,6 +190,18 @@ def format_events(
             chunks.append(final_text)
 
     return chunks
+
+
+_ACTION_RE = re.compile(
+    "(" + "|".join(re.escape(p) for p in ACTION_SUFFIX_PATTERNS) + r")\s*$"
+)
+
+
+def requires_action(summary: str) -> bool:
+    """予定名の末尾が提出・受験・終了系ならTrue（開始や個人予定はFalse）"""
+    if not summary:
+        return False
+    return bool(_ACTION_RE.search(summary.strip()))
 
 
 def normalize_text(text: str) -> str:
@@ -406,7 +420,7 @@ def fetch_ics_limited(
             log.warning("許可されていないURLへのアクセスをブロックしました")
             raise MoodleError(
                 "登録されているURLは許可されていません。"
-                "`/url 登録` で、大学のMoodleのカレンダーURLを登録し直してください。",
+                "`/登録` で、大学のMoodleのカレンダーURLを登録し直してください。",
                 FailureKind.INVALID,
             )
 
@@ -449,7 +463,7 @@ def fetch_ics_limited(
             log.warning("Moodleが HTTP %s を返しました (無効なURL/トークン)", status)
             raise MoodleError(
                 f"カレンダーURLが無効か、アクセス権がありません (HTTP {status})。"
-                "`/url 登録` で再登録してください。",
+                "`/登録` で再登録してください。",
                 FailureKind.INVALID,
             )
         elif status == 429 or 500 <= status <= 599:

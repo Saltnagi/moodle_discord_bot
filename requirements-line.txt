@@ -1,0 +1,9 @@
+# LINE版の追加分（Discord版の discord.py は不要）
+aiohttp>=3.9
+requests
+icalendar
+python-dotenv
+tzdata
+# テスト用
+pytest
+pytest-asyncio
