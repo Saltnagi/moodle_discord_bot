@@ -40,6 +40,8 @@ def cmd_register(line_user_id: str, url: str) -> None:
 
 
 def cmd_push_test(line_user_id: str, text: str) -> None:
+    if not settings.ACCESS_TOKEN:
+        sys.exit("LINE_CHANNEL_ACCESS_TOKEN が設定されていません（.env を確認してください）。")
     try:
         LineClient(settings.ACCESS_TOKEN).push(line_user_id, [text_message(text)])
     except LineApiError as e:
