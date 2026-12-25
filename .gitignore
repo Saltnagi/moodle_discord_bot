@@ -8,6 +8,7 @@
 *.lock
 logs/
 backups/
+data_line/
 __pycache__/
 *.pyc
 .venv/
