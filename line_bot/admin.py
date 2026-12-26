@@ -28,6 +28,8 @@ def cmd_status() -> None:
     print(f"今月のPush送信数: {total}通  内訳: {by_kind or 'なし'}")
     limit = database.get_meta("line_quota_limit") or settings.MONTHLY_PUSH_LIMIT
     print(f"上限の設定: {limit}")
+    ds = database.get_delivery_stats(30)
+    print(f"直近30日の配信成功率: {ds['rate']:.1f}% (成功: {ds['ok']} / 失敗: {ds['ng']} / 計: {ds['total']})")
 
 
 def cmd_register(line_user_id: str, url: str) -> None:

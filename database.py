@@ -325,6 +325,15 @@ def init_db() -> dict:
                 notified_at      TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS delivery_stats (
+                day    TEXT NOT NULL,
+                kind   TEXT NOT NULL,
+                result TEXT NOT NULL,
+                count  INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (day, kind, result)
+            )
+        """)
 
         conn.execute("PRAGMA journal_mode = WAL;")
 
@@ -949,4 +958,41 @@ def mark_survey_sent(
             (user_id, survey_key, sent_str),
         )
 
-
+
+
+
+def record_delivery(kind: str, ok: bool, now: Optional[datetime.datetime] = None) -> None:
+    """日次の配信成功・失敗件数を記録する（ユーザーIDや本文は残さない）。"""
+    dt = now or datetime.datetime.now(JST)
+    day = dt.astimezone(JST).strftime("%Y-%m-%d")
+    result = "ok" if ok else "ng"
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO delivery_stats (day, kind, result, count) VALUES (?, ?, ?, 1) "
+            "ON CONFLICT(day, kind, result) DO UPDATE SET count = count + 1",
+            (day, kind, result),
+        )
+
+
+def get_delivery_stats(days: int = 30) -> dict:
+    """直近 days 日の配信集計（ok, ng, total, rate）を返す。"""
+    cutoff = (datetime.datetime.now(JST) - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT result, COALESCE(SUM(count), 0) FROM delivery_stats WHERE day >= ? GROUP BY result",
+            (cutoff,),
+        ).fetchall()
+    counts = {r: c for r, c in rows}
+    ok = counts.get("ok", 0)
+    ng = counts.get("ng", 0)
+    total = ok + ng
+    rate = (ok / total * 100.0) if total > 0 else 0.0
+    return {"ok": ok, "ng": ng, "total": total, "rate": rate}
+
+
+def cleanup_old_research_events(days: int = 90) -> int:
+    """90日を超えた研究用生ログ（events）を削除する。日次集計（delivery_stats）は残す。"""
+    cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)).isoformat()
+    with _connect() as conn:
+        cur = conn.execute("DELETE FROM events WHERE ts_utc < ?", (cutoff,))
+        return cur.rowcount

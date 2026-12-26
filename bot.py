@@ -1018,7 +1018,9 @@ async def deliver_chunks(
                 await user.send(chunk, view=last_view)
             else:
                 await user.send(chunk)
+        database.record_delivery("discord_dm", True, now)
     except discord.Forbidden:
+        database.record_delivery("discord_dm", False, now)
         retry_after = now + datetime.timedelta(hours=DM_RETRY_HOURS)
         database.block_dm(user_id, retry_after)
         log.warning(

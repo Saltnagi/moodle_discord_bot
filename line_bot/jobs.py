@@ -74,24 +74,27 @@ class Pusher:
 
     # ---- 送信 ----
     async def send(self, uid: int, chunks: list, kind: str, now: datetime.datetime) -> PushResult:
-        """chunks（文章のリスト）をPushする。1つ=1通として数える。"""
+        """chunks（文章のリスト）をPushする。1リクエスト=1通として数える。"""
         if not chunks:
             return PushResult.OK
         to = store.line_id_of(uid)
         if not to or not store.is_following(uid):
             return PushResult.BLOCKED
-        if not self.allowed(kind, len(chunks), now):
+        size = settings.MAX_BUBBLES_PER_REQUEST
+        requests_count = (len(chunks) + size - 1) // size
+        if not self.allowed(kind, requests_count, now):
             await self._note_quota(kind, now)
             return PushResult.QUOTA
 
-        size = settings.MAX_BUBBLES_PER_REQUEST
         for i in range(0, len(chunks), size):
             group = chunks[i : i + size]
             try:
                 await asyncio.to_thread(self.svc.client.push, to, [text_message(t) for t in group])
             except LineApiError as e:
+                database.record_delivery(kind, False, now)
                 return self._on_error(uid, e, now)
-            store.add_pushed(kind, len(group), now)
+            store.add_pushed(kind, 1, now)
+            database.record_delivery(kind, True, now)
 
         database.clear_dm_block(uid)
         await self._maybe_warn(now)
@@ -292,6 +295,7 @@ class Runner:
         now = now or self.svc.now_fn()
         for name, fn in (
             ("古い記録の削除", lambda: database.cleanup_old_records(now)),
+            ("研究用生ログの削除", lambda: database.cleanup_old_research_events(90)),
             ("DBバックアップ", lambda: database.backup_db(BACKUP_KEEP)),
         ):
             try:
