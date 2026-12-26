@@ -2,6 +2,7 @@ import datetime
 import glob
 import hashlib
 import logging
+import url_crypto
 import os
 import secrets
 import shutil
@@ -337,16 +338,35 @@ def init_db() -> dict:
 
     _apply_defaults_migration_v1()
 
+    url_crypto.require_encryption_key()
+
     try:
         if os.path.exists(DB_FILE):
             os.chmod(DB_FILE, 0o600)
     except OSError:
         pass
 
+    migrated = False
+    with _connect() as conn:
+        rows = conn.execute("SELECT user_id, ics_url FROM users").fetchall()
+        for uid, raw_url in rows:
+            if raw_url and not raw_url.startswith(url_crypto.ENC_PREFIX):
+                conn.execute(
+                    "UPDATE users SET ics_url = ? WHERE user_id = ?",
+                    (url_crypto.encrypt_url(raw_url), uid),
+                )
+                migrated = True
+        if migrated:
+            conn.commit()
+    if migrated:
+        with _connect() as conn:
+            conn.execute("VACUUM")
+        log.info("既存の平文カレンダーURLを暗号化しました。")
+
     with _connect() as conn:
         rows = conn.execute("SELECT user_id, ics_url FROM users").fetchall()
 
-    return {user_id: ics_url for user_id, ics_url in rows}
+    return {user_id: url_crypto.decrypt_url(ics_url) for user_id, ics_url in rows}
 
 
 # --- ユーザーURL操作 ---
@@ -367,7 +387,7 @@ def save_user_url(user_id: int, ics_url: str) -> bool:
         )
         conn.execute(
             "INSERT OR REPLACE INTO users (user_id, ics_url) VALUES (?, ?)",
-            (user_id, ics_url),
+            (user_id, url_crypto.encrypt_url(ics_url)),
         )
         if not has_settings:
             _apply_default_settings(conn, user_id)
@@ -716,16 +736,18 @@ def backup_db(keep: int = BACKUP_KEEP) -> Optional[str]:
         log.error("DBバックアップの作成に失敗しました: %s", e)
         return None
 
-    # 古いバックアップのローテーション
+    # 古いバックアップのローテーション（7日を超えたものを削除）
+    cutoff = datetime.datetime.now().timestamp() - 7 * 86400
     pattern = os.path.join(backup_dir, "moodle_bot_*.db")
-    backups = sorted(glob.glob(pattern))
-    if len(backups) > keep:
-        for old_file in backups[:-keep]:
-            try:
+    for old_file in sorted(glob.glob(pattern)):
+        if os.path.abspath(old_file) == os.path.abspath(dest_path):
+            continue
+        try:
+            if os.path.getmtime(old_file) < cutoff:
                 os.remove(old_file)
                 log.info("古いDBバックアップを削除しました: %s", old_file)
-            except OSError as e:
-                log.warning("古いDBバックアップの削除に失敗 (%s): %s", old_file, e)
+        except OSError as e:
+            log.warning("古いDBバックアップの削除に失敗 (%s): %s", old_file, e)
 
     return dest_path
 

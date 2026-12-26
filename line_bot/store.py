@@ -7,6 +7,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 import database
+import url_crypto
 from database import _connect  # 既存の接続ヘルパー（commit/rollback/close を担う）
 
 JST = ZoneInfo("Asia/Tokyo")
@@ -64,7 +65,7 @@ def get_or_create_uid(line_user_id: str, now: datetime.datetime) -> int:
 def line_id_of(uid: int) -> Optional[str]:
     with _connect() as conn:
         row = conn.execute("SELECT line_user_id FROM line_users WHERE uid = ?", (uid,)).fetchone()
-    return row[0] if row else None
+    return url_crypto.decrypt_url(row[0]) if row else None
 
 
 def set_following(line_user_id: str, following: bool) -> None:
@@ -84,7 +85,7 @@ def is_following(uid: int) -> bool:
 def get_url(uid: int) -> Optional[str]:
     with _connect() as conn:
         row = conn.execute("SELECT ics_url FROM users WHERE user_id = ?", (uid,)).fetchone()
-    return row[0] if row else None
+    return url_crypto.decrypt_url(row[0]) if row else None
 
 
 def active_users() -> dict:
@@ -94,7 +95,7 @@ def active_users() -> dict:
             "SELECT u.user_id, u.ics_url FROM users u "
             "JOIN line_users l ON l.uid = u.user_id WHERE l.following = 1"
         ).fetchall()
-    return {uid: url for uid, url in rows}
+    return {uid: url_crypto.decrypt_url(url) for uid, url in rows}
 
 
 def counts() -> dict:

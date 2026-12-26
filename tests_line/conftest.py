@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 # config / database が読み込まれる前に、環境を整える（LINE版用のデータ置き場は一時フォルダ）
 os.environ["LINE_DATA_DIR"] = tempfile.mkdtemp()
 os.environ["MOODLE_ALLOWED_HOSTS"] = "moodle.example.ac.jp"
+from cryptography.fernet import Fernet  # noqa: E402
+os.environ.setdefault("URL_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii"))
 os.environ.pop("ADMIN_USER_ID", None)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
