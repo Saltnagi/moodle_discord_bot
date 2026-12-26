@@ -996,3 +996,14 @@ def cleanup_old_research_events(days: int = 90) -> int:
     with _connect() as conn:
         cur = conn.execute("DELETE FROM events WHERE ts_utc < ?", (cutoff,))
         return cur.rowcount
+
+
+def add_weekdays_jst(now: datetime.datetime, weekdays: int = 5) -> datetime.datetime:
+    """日本時間（JST）で月〜金を weekdays 日進めた日時を返す（祝日は考慮しない）。"""
+    dt = now.astimezone(JST)
+    added = 0
+    while added < weekdays:
+        dt += datetime.timedelta(days=1)
+        if dt.weekday() < 5:  # 0=月 .. 4=金
+            added += 1
+    return dt

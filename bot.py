@@ -1021,7 +1021,7 @@ async def deliver_chunks(
         database.record_delivery("discord_dm", True, now)
     except discord.Forbidden:
         database.record_delivery("discord_dm", False, now)
-        retry_after = now + datetime.timedelta(hours=DM_RETRY_HOURS)
+        retry_after = database.add_weekdays_jst(now, 5)
         database.block_dm(user_id, retry_after)
         log.warning(
             "ユーザー %s はDMを受け付けていません。%s 以降に再試行します。",

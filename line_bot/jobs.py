@@ -109,7 +109,7 @@ class Pusher:
             log.warning("LINE送信の一時的な失敗 (user=%s): %s", uid, e)
             return PushResult.FAILED
         # その他の4xx（ブロックされている、存在しないユーザー等）
-        retry_after = now + datetime.timedelta(hours=DM_RETRY_HOURS)
+        retry_after = database.add_weekdays_jst(now, 5)
         database.block_dm(uid, retry_after)
         log.warning("ユーザー %s には届かないため、%s 以降に再試行します: %s", uid, retry_after.strftime("%m-%d %H:%M"), e)
         return PushResult.BLOCKED
