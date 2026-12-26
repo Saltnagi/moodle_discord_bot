@@ -33,28 +33,9 @@ def test_all_day_event_and_empty():
     assert format_line.format_events([], NOW) == []
 
 
-@pytest.mark.asyncio
-async def test_format_events_splits_by_date_up_to_5_bubbles(tmp_path, monkeypatch):
-    import datetime
-    from zoneinfo import ZoneInfo
-    import moodle
-    from line_bot import format_line, jobs, store
-
-    jst = ZoneInfo("Asia/Tokyo")
-    now = datetime.datetime(2026, 12, 26, 9, 0, tzinfo=jst)
-    events = [
-        moodle.MoodleEvent(
-            uid=f"u{i}",
-            summary=f"課題{i}",
-            start=now + datetime.timedelta(days=i + 1),
-            end=now + datetime.timedelta(days=i + 1, hours=1),
-            description="",
-            course_name=f"科目{i}",
-        )
-        for i in range(6)
-    ]
-    chunks = format_line.format_events(events, now)
+def test_format_events_splits_by_date_up_to_5_bubbles():
+    events = [make_event(f"u{i}", f"課題{i}", NOW + timedelta(days=i + 1)) for i in range(6)]
+    chunks = format_line.format_events(events, NOW)
     assert 1 <= len(chunks) <= 5
-    # 予定の途中で切れていないこと
     for i in range(6):
         assert any(f"課題{i}" in c for c in chunks)

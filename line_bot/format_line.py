@@ -92,11 +92,15 @@ def format_events(
             if cur:
                 chunks.append("\n\n".join(cur))
                 cur, cur_len = [], 0
-            for part in dt_text.split("\n\n"):
+            parts = dt_text.split("\n\n")
+            heading_line = parts[0].split("\n")[0] if parts else ""
+            for p_idx, part in enumerate(parts):
                 part = part[:limit]
                 if cur and cur_len + 2 + len(part) > limit:
                     chunks.append("\n\n".join(cur))
                     cur, cur_len = [], 0
+                    if heading_line and not part.startswith(heading_line):
+                        part = f"{heading_line}\n{part}"[:limit]
                 cur.append(part)
                 cur_len += len(part) + (2 if len(cur) > 1 else 0)
             continue

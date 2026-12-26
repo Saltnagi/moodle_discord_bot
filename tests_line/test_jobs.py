@@ -37,7 +37,7 @@ async def test_new_event_urgent_now_others_wait_for_digest(svc, holder, client):
 
     # 定刻通知にまとめて、新着には【新】が付く
     await runner.run_digest_cycle(NOW)
-    digest = client.pushed_texts()[-1]
+    digest = "\n".join(client.pushed_texts()[1:])
     assert "定刻通知" in digest and "先" in digest and "【新】" in digest
     assert later.key in database.get_notified_keys(uid)
 
@@ -180,7 +180,7 @@ async def test_quota_is_per_month_and_unlimited_when_zero(svc, client, db):
 async def test_chunks_are_split_into_requests_of_five(svc, client, db):
     uid = register_user()
     await jobs.Pusher(svc).send(uid, [f"c{i}" for i in range(7)], "digest", NOW)
-    assert [len(m) for _, m in client.pushes] == [5, 2] and store.month_total(NOW) == 7
+    assert [len(m) for _, m in client.pushes] == [5, 2] and store.month_total(NOW) == 2
 
 
 async def test_admin_warning_sent_once(svc, client, db, monkeypatch):

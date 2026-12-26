@@ -5,7 +5,7 @@ import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ROOT_MODULES = ["config.py", "database.py", "moodle.py", "errors.py", "health.py", "syllabus.py", "single_instance.py"]
+ROOT_MODULES = ["config.py", "database.py", "moodle.py", "errors.py", "health.py", "syllabus.py", "single_instance.py", "url_crypto.py"]
 
 
 def test_env_file_is_loaded_before_settings(tmp_path):

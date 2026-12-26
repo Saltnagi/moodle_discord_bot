@@ -231,7 +231,8 @@ def test_url_update_does_not_reset_settings(isolated_db):
     # URLが更新され、設定は保持されている
     with database._connect() as conn:
         row = conn.execute("SELECT ics_url FROM users WHERE user_id = ?", (uid,)).fetchone()
-    assert row[0] == url2
+    import url_crypto
+    assert url_crypto.decrypt_url(row[0]) == url2
     assert database.get_filter_words(uid) == ["情報工学"]
     assert database.get_exclude_words(uid) == ["フィードバック"]
     assert database.get_period_days(uid) == 21
