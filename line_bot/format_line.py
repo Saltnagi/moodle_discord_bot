@@ -62,27 +62,52 @@ def format_events(
     if not ordered:
         return []
 
-    chunks: list = []
-    cur: list = [header] if header else []
-    cur_len = len(header) if header else 0
+    # 日付ごとにグループ化
+    day_groups: list = []
     last_day = None
-
     for ev in ordered:
         when = ev.due_at(now) or ev.start
         day = when.date()
-        heading = date_heading(when, now)
         block = format_single_event(ev, now, is_new=ev.key in new_keys)
-        text = f"{heading}\n{block}" if day != last_day else block
-        text = text[:limit]  # 1件だけで上限を超えることは通常ない（念のため）
+        if day != last_day:
+            heading = date_heading(when, now)
+            day_groups.append([f"{heading}\n{block}"])
+            last_day = day
+        else:
+            day_groups[-1].append(block)
 
-        if cur and cur_len + 2 + len(text) > limit:
+    day_texts = ["\n\n".join(g) for g in day_groups]
+    if header and day_texts:
+        day_texts[0] = f"{header}\n\n{day_texts[0]}"
+
+    max_bubbles = settings.MAX_BUBBLES_PER_REQUEST
+    if len(day_texts) <= max_bubbles and all(len(t) <= limit for t in day_texts):
+        return day_texts
+
+    chunks: list = []
+    cur: list = []
+    cur_len = 0
+    for idx, dt_text in enumerate(day_texts):
+        if len(dt_text) > limit:
+            if cur:
+                chunks.append("\n\n".join(cur))
+                cur, cur_len = [], 0
+            for part in dt_text.split("\n\n"):
+                part = part[:limit]
+                if cur and cur_len + 2 + len(part) > limit:
+                    chunks.append("\n\n".join(cur))
+                    cur, cur_len = [], 0
+                cur.append(part)
+                cur_len += len(part) + (2 if len(cur) > 1 else 0)
+            continue
+
+        remaining_days = len(day_texts) - idx
+        remaining_slots = max_bubbles - len(chunks)
+        if cur and (cur_len + 2 + len(dt_text) > limit or remaining_days <= remaining_slots - 1):
             chunks.append("\n\n".join(cur))
             cur, cur_len = [], 0
-            if day == last_day:  # 同じ日の途中で分かれたら、新しい通の先頭に日付を付け直す
-                text = f"{heading}\n{block}"[:limit]
-        cur.append(text)
-        cur_len += len(text) + (2 if len(cur) > 1 else 0)
-        last_day = day
+        cur.append(dt_text)
+        cur_len += len(dt_text) + (2 if len(cur) > 1 else 0)
 
     if cur:
         chunks.append("\n\n".join(cur))
